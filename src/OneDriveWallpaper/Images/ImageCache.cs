@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System.Globalization;
+using OneDriveWallpaper.Index;
+
+namespace OneDriveWallpaper.Images;
+
+public sealed record CachedRendition(long PhotoId, int W, int H, string Path);
+
+/// <summary>Bounded on-disk cache of screen-sized JPEG renditions, tracked in the index database. Thread-safe.</summary>
+public sealed class ImageCache
+{
+    private const string TempSuffix = ".tmp";
+
+    private readonly string _dir;
+    private readonly IndexStore _store;
+    private readonly long _cap;
+    private readonly TimeProvider _time;
+    private readonly object _lock = new();
+
+    public ImageCache(string dir, IndexStore store, long capBytes, TimeProvider? time = null)
+    {
+        _dir = dir;
+        _store = store;
+        _cap = capBytes;
+        _time = time ?? TimeProvider.System;
+        if (!Directory.Exists(dir))
+            Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    private static string FileName(long photoId, int w, int h) =>
+        string.Create(CultureInfo.InvariantCulture, $"{photoId}_{w}x{h}.jpg");
+
+    private static bool TryParse(string file, out CachedRendition? r, string dir)
+    {
+        r = null;
+        if (!file.EndsWith(".jpg", StringComparison.Ordinal)) return false;
+        var parts = file[..^4].Split('_', 2);
+        if (parts.Length != 2) return false;
+        var dims = parts[1].Split('x');
+        if (dims.Length != 2
+            || !long.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var id)
+            || !int.TryParse(dims[0], NumberStyles.None, CultureInfo.InvariantCulture, out var w)
+            || !int.TryParse(dims[1], NumberStyles.None, CultureInfo.InvariantCulture, out var h)) return false;
+        r = new CachedRendition(id, w, h, System.IO.Path.Combine(dir, file));
+        return true;
+    }
+
+    public string? TryGet(long photoId, int w, int h)
+    {
+        lock (_lock)
+        {
+            var name = FileName(photoId, w, h);
+            var path = System.IO.Path.Combine(_dir, name);
+            if (!File.Exists(path)) return null;
+            _store.TouchCacheEntry(name, _time.GetUtcNow());
+            return path;
+        }
+    }
+
+    public CachedRendition Put(long photoId, int w, int h, byte[] jpeg)
+    {
+        lock (_lock)
+        {
+            var name = FileName(photoId, w, h);
+            var path = System.IO.Path.Combine(_dir, name);
+            var tmp = System.IO.Path.Combine(_dir, $".{name}.{Guid.NewGuid():N}{TempSuffix}");
+            try
+            {
+                File.WriteAllBytes(tmp, jpeg);
+                File.Move(tmp, path, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tmp)) File.Delete(tmp);
+            }
+            _store.UpsertCacheEntry(name, photoId, jpeg.LongLength, _time.GetUtcNow());
+            return new CachedRendition(photoId, w, h, path);
+        }
+    }
+
+    /// <summary>The most recently accessed rendition of the photo, if any.</summary>
+    public CachedRendition? TryGetAny(long photoId)
+    {
+        lock (_lock)
+        {
+            foreach (var e in _store.GetCacheEntries().Where(e => e.PhotoId == photoId).OrderByDescending(e => e.LastAccess))
+                if (File.Exists(System.IO.Path.Combine(_dir, e.File)) && TryParse(e.File, out var r, _dir)) return r;
+            return null;
+        }
+    }
+
+    public IReadOnlyList<CachedRendition> All()
+    {
+        lock (_lock)
+        {
+            var list = new List<CachedRendition>();
+            foreach (var e in _store.GetCacheEntries())
+                if (File.Exists(System.IO.Path.Combine(_dir, e.File)) && TryParse(e.File, out var r, _dir)) list.Add(r!);
+            return list;
+        }
+    }
+
+    /// <summary>
+    /// Reconciles disk and database (drops rows without files and files without rows), then removes the
+    /// least-recently-accessed unpinned renditions until the total size is within the cap.
+    /// </summary>
+    public void Evict(IReadOnlySet<long> pinned)
+    {
+        lock (_lock)
+        {
+            var entries = _store.GetCacheEntries().ToList();
+            var live = new List<(string File, long PhotoId, long Bytes, DateTimeOffset LastAccess)>();
+            foreach (var e in entries)
+            {
+                if (File.Exists(System.IO.Path.Combine(_dir, e.File))) live.Add(e);
+                else _store.DeleteCacheEntry(e.File);
+            }
+
+            var known = live.Select(e => e.File).ToHashSet(StringComparer.Ordinal);
+            foreach (var path in Directory.EnumerateFiles(_dir))
+            {
+                var name = System.IO.Path.GetFileName(path);
+                if (name.EndsWith(TempSuffix, StringComparison.Ordinal) || known.Contains(name)) continue;
+                TryDelete(path);
+            }
+
+            var total = live.Sum(e => e.Bytes);
+            foreach (var e in live.OrderBy(e => e.LastAccess).ThenBy(e => e.File, StringComparer.Ordinal))
+            {
+                if (total <= _cap) break;
+                if (pinned.Contains(e.PhotoId)) continue;
+                TryDelete(System.IO.Path.Combine(_dir, e.File));
+                _store.DeleteCacheEntry(e.File);
+                total -= e.Bytes;
+            }
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+}

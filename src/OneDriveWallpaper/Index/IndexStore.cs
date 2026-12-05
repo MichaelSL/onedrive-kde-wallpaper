@@ -361,6 +361,54 @@ public sealed class IndexStore : IDisposable
             return Scalar($"SELECT i.id FROM items i WHERE {RepresentativeFilter} AND i.photo_id = $p", ("$p", photoId)) as string;
     }
 
+    public void UpsertCacheEntry(string file, long photoId, long bytes, DateTimeOffset at)
+    {
+        lock (_lock)
+            ExecCached("""
+                INSERT INTO cache_entries(file, photo_id, bytes, last_access) VALUES($f, $p, $b, $a)
+                ON CONFLICT(file) DO UPDATE SET photo_id = $p, bytes = $b, last_access = $a
+                """,
+                ("$f", file), ("$p", photoId), ("$b", bytes), ("$a", at.UtcDateTime.ToString(Iso, CultureInfo.InvariantCulture)));
+    }
+
+    public void TouchCacheEntry(string file, DateTimeOffset at)
+    {
+        lock (_lock)
+            ExecCached("UPDATE cache_entries SET last_access = $a WHERE file = $f",
+                ("$f", file), ("$a", at.UtcDateTime.ToString(Iso, CultureInfo.InvariantCulture)));
+    }
+
+    public void DeleteCacheEntry(string file)
+    {
+        lock (_lock) ExecCached("DELETE FROM cache_entries WHERE file = $f", ("$f", file));
+    }
+
+    public IReadOnlyList<(string File, long PhotoId, long Bytes, DateTimeOffset LastAccess)> GetCacheEntries()
+    {
+        lock (_lock)
+        {
+            var list = new List<(string, long, long, DateTimeOffset)>();
+            using var cmd = Cmd("SELECT file, photo_id, bytes, last_access FROM cache_entries ORDER BY last_access, file", []);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                list.Add((r.GetString(0), r.IsDBNull(1) ? 0 : r.GetInt64(1), r.GetInt64(2),
+                    DateTimeOffset.Parse(r.GetString(3), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)));
+            return list;
+        }
+    }
+
+    /// <summary>Width/height of the photo's representative item; nulls when unknown or the photo is absent.</summary>
+    public (int? W, int? H) GetPhotoSize(long photoId)
+    {
+        lock (_lock)
+        {
+            using var cmd = Cmd($"SELECT i.width, i.height FROM items i WHERE {RepresentativeFilter} AND i.photo_id = $p", [("$p", photoId)]);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return (null, null);
+            return (r.IsDBNull(0) ? null : r.GetInt32(0), r.IsDBNull(1) ? null : r.GetInt32(1));
+        }
+    }
+
     private int ReadEpoch() => int.TryParse(GetMeta("bag_epoch"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var e) ? e : 0;
 
     public int GetEpoch() { lock (_lock) return ReadEpoch(); }

@@ -14,6 +14,7 @@ public sealed class FakeGraphClient : IGraphClient
     public Dictionary<string, byte[]> Thumbnails { get; } = [];
     public Dictionary<string, byte[]> Contents { get; } = [];
     public List<string?> DeltaRequests { get; } = [];
+    public bool Offline { get; set; }
     public int ResolveCalls { get; private set; }
     public int ThumbnailCalls { get; private set; }
     public int ContentCalls { get; private set; }
@@ -52,12 +53,14 @@ public sealed class FakeGraphClient : IGraphClient
     public Task<byte[]?> GetThumbnailAsync(string itemId, int width, int height, CancellationToken ct)
     {
         ThumbnailCalls++;
+        if (Offline) throw new GraphUnavailableException("offline");
         return Task.FromResult(Thumbnails.TryGetValue(itemId, out var b) ? b : null);
     }
 
     public Task<byte[]> GetContentAsync(string itemId, CancellationToken ct)
     {
         ContentCalls++;
+        if (Offline) throw new GraphUnavailableException("offline");
         return Contents.TryGetValue(itemId, out var b) ? Task.FromResult(b) : throw new FileNotFoundException(itemId);
     }
 }
