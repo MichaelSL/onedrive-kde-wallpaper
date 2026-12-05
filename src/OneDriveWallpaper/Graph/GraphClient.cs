@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using OneDriveWallpaper.Auth;
+using OneDriveWallpaper.Index;
+
+namespace OneDriveWallpaper.Graph;
+
+public sealed class GraphClient(
+    HttpClient http,
+    ITokenProvider tokens,
+    Func<TimeSpan, CancellationToken, Task>? delay = null) : IGraphClient
+{
+    private const string BaseUrl = "https://graph.microsoft.com/v1.0";
+    private const int MaxAttempts = 5;
+    private static readonly TimeSpan DefaultRetryAfter = TimeSpan.FromSeconds(5);
+
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay = delay ?? Task.Delay;
+
+    public async Task<string> ResolveFolderIdAsync(string path, CancellationToken ct)
+    {
+        var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries).Select(Uri.EscapeDataString);
+        var url = $"{BaseUrl}/me/drive/root:/{string.Join('/', segments)}:?select=id";
+        using var response = await SendAsync(url, bearer: true, ct);
+        EnsureSuccess(response);
+        using var doc = await ReadJsonAsync(response, ct);
+        if (doc.RootElement.TryGetProperty("id", out var id) && id.GetString() is { Length: > 0 } value)
+        {
+            return value;
+        }
+
+        throw new GraphUnavailableException($"Folder '{path}' response had no id.");
+    }
+
+    public async Task<DeltaPage> GetDeltaPageAsync(string? linkOrNull, string rootFolderId, CancellationToken ct)
+    {
+        var url = linkOrNull ?? $"{BaseUrl}/me/drive/items/{Uri.EscapeDataString(rootFolderId)}/delta";
+        using var response = await SendAsync(url, bearer: true, ct);
+        if (response.StatusCode == HttpStatusCode.Gone)
+        {
+            throw new ResyncRequiredException();
+        }
+
+        EnsureSuccess(response);
+        DeltaResponseDto? dto;
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            dto = await JsonSerializer.DeserializeAsync<DeltaResponseDto>(stream, cancellationToken: ct);
+        }
+        catch (JsonException ex)
+        {
+            throw new GraphUnavailableException("Malformed delta response.", ex);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new GraphUnavailableException("Network error reading delta response.", ex);
+        }
+
+        var entries = (dto?.Value ?? []).Where(i => !string.IsNullOrEmpty(i.Id)).Select(ToEntry).ToList();
+        return new DeltaPage(entries, dto?.NextLink, dto?.DeltaLink);
+    }
+
+    public async Task<byte[]?> GetThumbnailAsync(string itemId, int width, int height, CancellationToken ct)
+    {
+        var key = $"c{width}x{height}";
+        var url = $"{BaseUrl}/me/drive/items/{Uri.EscapeDataString(itemId)}/thumbnails?select={key}";
+        using var response = await SendAsync(url, bearer: true, ct);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        EnsureSuccess(response);
+        using var doc = await ReadJsonAsync(response, ct);
+        if (!doc.RootElement.TryGetProperty("value", out var list)
+            || list.ValueKind != JsonValueKind.Array
+            || list.GetArrayLength() == 0
+            || !list[0].TryGetProperty(key, out var thumb)
+            || !thumb.TryGetProperty("url", out var urlProp)
+            || urlProp.GetString() is not { Length: > 0 } thumbUrl)
+        {
+            return null;
+        }
+
+        // Pre-authenticated URL: no bearer.
+        using var image = await SendAsync(thumbUrl, bearer: false, ct);
+        EnsureSuccess(image);
+        return await ReadBytesAsync(image, ct);
+    }
+
+    public async Task<byte[]> GetContentAsync(string itemId, CancellationToken ct)
+    {
+        var url = $"{BaseUrl}/me/drive/items/{Uri.EscapeDataString(itemId)}/content";
+        using var response = await SendAsync(url, bearer: true, ct);
+        EnsureSuccess(response);
+        return await ReadBytesAsync(response, ct);
+    }
+
+    private static DeltaEntry ToEntry(DriveItemDto item)
+    {
+        var id = item.Id!;
+        var name = item.Name ?? string.Empty;
+        var parentId = item.ParentReference?.Id;
+        var isDeleted = item.Deleted is not null;
+        var isFolder = item.Folder is not null;
+        DriveItemRecord? file = null;
+
+        var mime = item.File?.MimeType;
+        if (!isDeleted && !isFolder && mime is not null && mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+        {
+            file = new DriveItemRecord(
+                Id: id,
+                ParentId: parentId ?? string.Empty,
+                Name: name,
+                Hash: PickHash(id, item.File?.Hashes),
+                MimeType: mime,
+                Width: item.Image?.Width,
+                Height: item.Image?.Height,
+                TakenDate: ParseTakenDate(item.Photo?.TakenDateTime),
+                CreatedAt: item.CreatedDateTime ?? DateTimeOffset.UnixEpoch,
+                HasCamera: !string.IsNullOrWhiteSpace(item.Photo?.CameraMake) || !string.IsNullOrWhiteSpace(item.Photo?.CameraModel),
+                Size: item.Size ?? 0);
+        }
+
+        return new DeltaEntry(id, name, parentId, isFolder, isDeleted, file);
+    }
+
+    private static string PickHash(string id, HashesDto? h)
+    {
+        if (!string.IsNullOrEmpty(h?.QuickXorHash)) return h.QuickXorHash;
+        if (!string.IsNullOrEmpty(h?.Sha1Hash)) return h.Sha1Hash;
+        if (!string.IsNullOrEmpty(h?.Sha256Hash)) return h.Sha256Hash;
+        return "id:" + id;
+    }
+
+    // EXIF is wall-clock: keep the calendar date as written, with no time-zone conversion.
+    private static DateOnly? ParseTakenDate(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return null;
+        return DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dto)
+            ? DateOnly.FromDateTime(dto.DateTime)
+            : null;
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(string url, bool bearer, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            if (bearer)
+            {
+                var token = await tokens.GetAccessTokenAsync(ct)
+                    ?? throw new GraphUnavailableException("No access token available (not signed in).");
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            }
+
+            HttpResponseMessage response;
+            try
+            {
+                response = await http.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct);
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new GraphUnavailableException("Network error contacting Microsoft Graph.", ex);
+            }
+
+            if (response.StatusCode is not (HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable))
+            {
+                return response;
+            }
+
+            var wait = RetryAfter(response);
+            var status = response.StatusCode;
+            response.Dispose();
+            if (attempt >= MaxAttempts)
+            {
+                throw new GraphUnavailableException($"Microsoft Graph kept responding {(int)status} after {MaxAttempts} attempts.");
+            }
+
+            await _delay(wait, ct);
+        }
+    }
+
+    private static TimeSpan RetryAfter(HttpResponseMessage response)
+    {
+        var ra = response.Headers.RetryAfter;
+        if (ra?.Delta is { } delta) return delta;
+        if (ra?.Date is { } date)
+        {
+            var d = date - DateTimeOffset.UtcNow;
+            return d > TimeSpan.Zero ? d : DefaultRetryAfter;
+        }
+
+        return DefaultRetryAfter;
+    }
+
+    private static void EnsureSuccess(HttpResponseMessage response)
+    {
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new GraphUnavailableException($"Microsoft Graph returned {(int)response.StatusCode} {response.ReasonPhrase}.");
+        }
+    }
+
+    private static async Task<JsonDocument> ReadJsonAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            return await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        }
+        catch (JsonException ex)
+        {
+            throw new GraphUnavailableException("Malformed Graph response.", ex);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new GraphUnavailableException("Network error reading Graph response.", ex);
+        }
+    }
+
+    private static async Task<byte[]> ReadBytesAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            return await response.Content.ReadAsByteArrayAsync(ct);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new GraphUnavailableException("Network error reading response body.", ex);
+        }
+    }
+}
