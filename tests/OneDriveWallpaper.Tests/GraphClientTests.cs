@@ -303,4 +303,155 @@ public class GraphClientTests
             "https://graph.microsoft.com/v1.0/me/drive/root:/Pictures/Camera%20Roll:?select=id",
             handler.Requests[0].Uri.OriginalString);
     }
+
+    private static HttpResponseMessage Throttle(Action<HttpResponseHeaders> setHeaders)
+    {
+        var r = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        setHeaders(r.Headers);
+        return r;
+    }
+
+    [Fact]
+    public async Task Retry_after_http_date_is_honoured()
+    {
+        var (client, handler, delays) = Make();
+        handler.Enqueue(_ => Throttle(h => h.RetryAfter = new RetryConditionHeaderValue(DateTimeOffset.UtcNow.AddSeconds(30))));
+        handler.EnqueueJson("""{ "value": [] }""");
+
+        await client.GetDeltaPageAsync(null, "ROOT", CancellationToken.None);
+
+        var d = Assert.Single(delays);
+        Assert.InRange(d, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30));
+    }
+
+    [Fact]
+    public async Task Retry_after_past_date_waits_zero()
+    {
+        var (client, handler, delays) = Make();
+        handler.Enqueue(_ => Throttle(h => h.RetryAfter = new RetryConditionHeaderValue(DateTimeOffset.UtcNow.AddMinutes(-5))));
+        handler.EnqueueJson("""{ "value": [] }""");
+
+        await client.GetDeltaPageAsync(null, "ROOT", CancellationToken.None);
+
+        Assert.Equal([TimeSpan.Zero], delays);
+    }
+
+    [Fact]
+    public async Task Retry_after_is_capped_at_five_minutes()
+    {
+        var (client, handler, delays) = Make();
+        handler.Enqueue(_ => Throttle(h => h.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromHours(2))));
+        handler.EnqueueJson("""{ "value": [] }""");
+
+        await client.GetDeltaPageAsync(null, "ROOT", CancellationToken.None);
+
+        Assert.Equal([TimeSpan.FromMinutes(5)], delays);
+    }
+
+    [Fact]
+    public async Task Cancellation_during_retry_delay_propagates()
+    {
+        var handler = new StubHttpHandler();
+        handler.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+        using var cts = new CancellationTokenSource();
+        var client = new GraphClient(new HttpClient(handler), new FakeTokenProvider(), (_, ct) =>
+        {
+            cts.Cancel();
+            ct.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.GetDeltaPageAsync(null, "ROOT", cts.Token));
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Timeout_maps_to_GraphUnavailable()
+    {
+        var (client, handler, _) = Make();
+        handler.Enqueue(_ => throw new TaskCanceledException("timeout", new TimeoutException()));
+
+        await Assert.ThrowsAsync<GraphUnavailableException>(() =>
+            client.GetDeltaPageAsync(null, "ROOT", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task TimeoutException_maps_to_GraphUnavailable()
+    {
+        var (client, handler, _) = Make();
+        handler.Enqueue(_ => throw new TimeoutException());
+
+        await Assert.ThrowsAsync<GraphUnavailableException>(() =>
+            client.GetDeltaPageAsync(null, "ROOT", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task User_cancellation_propagates()
+    {
+        var (client, handler, _) = Make();
+        using var cts = new CancellationTokenSource();
+        handler.Enqueue(_ =>
+        {
+            cts.Cancel();
+            throw new TaskCanceledException("cancelled", null, cts.Token);
+        });
+
+        var ex = await Record.ExceptionAsync(() => client.GetDeltaPageAsync(null, "ROOT", cts.Token));
+
+        Assert.IsAssignableFrom<OperationCanceledException>(ex);
+        Assert.IsNotType<GraphUnavailableException>(ex);
+    }
+
+    [Fact]
+    public async Task Retry_sends_fresh_request_with_bearer()
+    {
+        var (client, handler, _) = Make();
+        handler.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        handler.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+        handler.EnqueueJson("""{ "value": [] }""");
+
+        await client.GetDeltaPageAsync(null, "ROOT", CancellationToken.None);
+
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.All(handler.Requests, r => Assert.Equal("Bearer tok", r.Authorization));
+    }
+
+    [Fact]
+    public async Task ResolveFolderId_encodes_hash_and_percent()
+    {
+        var (client, handler, _) = Make();
+        handler.EnqueueJson("""{ "id": "X" }""");
+
+        await client.ResolveFolderIdAsync("Pics #1/100% real", CancellationToken.None);
+
+        Assert.Equal(
+            "https://graph.microsoft.com/v1.0/me/drive/root:/Pics%20%231/100%25%20real:?select=id",
+            handler.Requests[0].Uri.OriginalString);
+    }
+
+    [Fact]
+    public async Task ResolveFolderId_404_throws_FolderNotFound_with_path()
+    {
+        var (client, handler, _) = Make();
+        handler.EnqueueJson("""{ "error": { "code": "itemNotFound" } }""", HttpStatusCode.NotFound);
+
+        var ex = await Assert.ThrowsAsync<FolderNotFoundException>(() =>
+            client.ResolveFolderIdAsync("Nope/Missing", CancellationToken.None));
+        Assert.Contains("Nope/Missing", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("/")]
+    public async Task ResolveFolderId_empty_path_is_drive_root(string path)
+    {
+        var (client, handler, _) = Make();
+        handler.EnqueueJson("""{ "id": "ROOTID" }""");
+
+        var id = await client.ResolveFolderIdAsync(path, CancellationToken.None);
+
+        Assert.Equal("ROOTID", id);
+        Assert.Equal("https://graph.microsoft.com/v1.0/me/drive/root?select=id", handler.Requests[0].Uri.OriginalString);
+    }
 }

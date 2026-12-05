@@ -21,6 +21,12 @@ public sealed class GraphUnavailableException : Exception
     public GraphUnavailableException(string message, Exception inner) : base(message, inner) { }
 }
 
+/// <summary>The configured OneDrive folder does not exist.</summary>
+public sealed class FolderNotFoundException : Exception
+{
+    public FolderNotFoundException(string path) : base($"OneDrive folder not found: '{path}'.") { }
+}
+
 public interface IGraphClient
 {
     Task<string> ResolveFolderIdAsync(string path, CancellationToken ct);

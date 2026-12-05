@@ -15,6 +15,7 @@ public sealed class GraphClient(
 {
     private const string BaseUrl = "https://graph.microsoft.com/v1.0";
     private const int MaxAttempts = 5;
+    private static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan DefaultRetryAfter = TimeSpan.FromSeconds(5);
 
     private readonly Func<TimeSpan, CancellationToken, Task> _delay = delay ?? Task.Delay;
@@ -22,8 +23,16 @@ public sealed class GraphClient(
     public async Task<string> ResolveFolderIdAsync(string path, CancellationToken ct)
     {
         var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries).Select(Uri.EscapeDataString);
-        var url = $"{BaseUrl}/me/drive/root:/{string.Join('/', segments)}:?select=id";
+        var escaped = string.Join('/', segments);
+        var url = escaped.Length == 0
+            ? $"{BaseUrl}/me/drive/root?select=id"
+            : $"{BaseUrl}/me/drive/root:/{escaped}:?select=id";
         using var response = await SendAsync(url, bearer: true, ct);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new FolderNotFoundException(path);
+        }
+
         EnsureSuccess(response);
         using var doc = await ReadJsonAsync(response, ct);
         if (doc.RootElement.TryGetProperty("id", out var id) && id.GetString() is { Length: > 0 } value)
@@ -166,6 +175,14 @@ public sealed class GraphClient(
             {
                 throw new GraphUnavailableException("Network error contacting Microsoft Graph.", ex);
             }
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+                throw new GraphUnavailableException("Request to Microsoft Graph timed out.", ex);
+            }
+            catch (TimeoutException ex)
+            {
+                throw new GraphUnavailableException("Request to Microsoft Graph timed out.", ex);
+            }
 
             if (response.StatusCode is not (HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable))
             {
@@ -187,14 +204,12 @@ public sealed class GraphClient(
     private static TimeSpan RetryAfter(HttpResponseMessage response)
     {
         var ra = response.Headers.RetryAfter;
-        if (ra?.Delta is { } delta) return delta;
-        if (ra?.Date is { } date)
-        {
-            var d = date - DateTimeOffset.UtcNow;
-            return d > TimeSpan.Zero ? d : DefaultRetryAfter;
-        }
+        TimeSpan wait;
+        if (ra?.Delta is { } delta) wait = delta;
+        else if (ra?.Date is { } date) wait = date - DateTimeOffset.UtcNow;
+        else wait = DefaultRetryAfter;
 
-        return DefaultRetryAfter;
+        return wait < TimeSpan.Zero ? TimeSpan.Zero : wait > MaxRetryAfter ? MaxRetryAfter : wait;
     }
 
     private static void EnsureSuccess(HttpResponseMessage response)
