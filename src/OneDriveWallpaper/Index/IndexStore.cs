@@ -360,4 +360,43 @@ public sealed class IndexStore : IDisposable
         lock (_lock)
             return Scalar($"SELECT i.id FROM items i WHERE {RepresentativeFilter} AND i.photo_id = $p", ("$p", photoId)) as string;
     }
+
+    private int ReadEpoch() => int.TryParse(GetMeta("bag_epoch"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var e) ? e : 0;
+
+    public int GetEpoch() { lock (_lock) return ReadEpoch(); }
+
+    public void IncrementEpoch()
+    {
+        lock (_lock) SetMeta("bag_epoch", (ReadEpoch() + 1).ToString(CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>Records a showing in the current epoch. <c>at</c> is stored as UTC round-trip text so lexical comparison is chronological.</summary>
+    public void RecordShown(long photoId, string slotId, DateTimeOffset at)
+    {
+        lock (_lock)
+            ExecCached("INSERT INTO shown(photo_id, slot_id, at, epoch) VALUES($p, $s, $a, $e)",
+                ("$p", photoId), ("$s", slotId), ("$a", at.UtcDateTime.ToString(Iso, CultureInfo.InvariantCulture)), ("$e", ReadEpoch()));
+    }
+
+    public IReadOnlySet<long> GetShownInEpoch()
+    {
+        lock (_lock)
+            return ReadIds("SELECT DISTINCT photo_id FROM shown WHERE epoch = $e", ("$e", ReadEpoch()));
+    }
+
+    public IReadOnlySet<long> GetShownSince(DateTimeOffset since)
+    {
+        lock (_lock)
+            return ReadIds("SELECT DISTINCT photo_id FROM shown WHERE at >= $a",
+                ("$a", since.UtcDateTime.ToString(Iso, CultureInfo.InvariantCulture)));
+    }
+
+    private HashSet<long> ReadIds(string sql, params (string, object?)[] args)
+    {
+        var set = new HashSet<long>();
+        using var cmd = Cmd(sql, args);
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) set.Add(r.GetInt64(0));
+        return set;
+    }
 }
