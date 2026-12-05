@@ -141,20 +141,21 @@ public void Format_strips_metadata(string? input, string expected) =>
     - `void UpsertFolder(string id, string name, string? parentId)`
     - `void UpsertItem(DriveItemRecord item)` — creates/links a `photos` row by `Hash`
     - `void MarkDeleted(string id)` — item or folder (folder deletion marks descendants deleted at `RebuildPaths`)
-    - `void RebuildPaths()` — recursive CTE from root: sets `items.rel_path` (e.g. `2016/03/14/IMG_1.jpg`) and fills `taken_date` for items whose `TakenDate` was null from the `YYYY/MM/DD` path prefix, else from `CreatedAt` date; items not under root → `rel_path = NULL` (ineligible)
+    - `void RebuildPaths()` — recursive CTE from root: sets `items.rel_path` (e.g. `2016/03/14/IMG_1.jpg`) and recomputes `items.taken_date` for **every** item as `exif_taken_date` ?? date from the `YYYY/MM/DD` path prefix ?? `CreatedAt` date (so moving a file between date folders updates it); items not under root → `rel_path = NULL` (ineligible)
     - `string? GetDeltaLink()`; `void SetDeltaLink(string? link)`
     - `void ResetIndex()` — clears items, folders, delta link; **keeps** `photos`, `exclusions`, `shown`, `slots`
     - `IReadOnlyList<EligibleCandidate> GetCandidates()` — one row per photo (representative = lowest `item_id` among non-deleted items with non-null `rel_path`), excluded photos omitted
     - `(int Indexed, int Excluded) GetCounts()`
     - `void Exclude(long photoId)`; `int ResetExclusions()`
     - `string? GetItemIdForPhoto(long photoId)` (representative, non-deleted)
-- Schema (`PRAGMA user_version = 1`, WAL): `meta(key PK, value)`, `folders(id PK, name, parent_id, deleted)`, `photos(id INTEGER PK, hash UNIQUE)`, `items(id PK, photo_id, parent_id, name, mime, width, height, taken_date, created_at, has_camera, size, rel_path, deleted)`, `exclusions(photo_id PK, at)`, `shown(photo_id, slot_id, at, epoch)`, `slots(id PK, interval_min, width, height, current_photo, current_on_this_day, shown_since, next_photo, last_seen)`, `cache_entries(file PK, photo_id, bytes, last_access)`. Later tasks add methods over these tables; schema is created here.
+- Schema (`PRAGMA user_version = 1`, WAL): `meta(key PK, value)`, `folders(id PK, name, parent_id, deleted)`, `photos(id INTEGER PK, hash UNIQUE)`, `items(id PK, photo_id, parent_id, name, mime, width, height, exif_taken_date, taken_date, created_at, has_camera, size, rel_path, deleted)`, `exclusions(photo_id PK, at)`, `shown(photo_id, slot_id, at, epoch)`, `slots(id PK, interval_min, width, height, current_photo, current_on_this_day, shown_since, next_photo, last_seen)`, `cache_entries(file PK, photo_id, bytes, last_access)`. Later tasks add methods over these tables; schema is created here.
 
 - [ ] **Step 1: Failing tests**
   - `Duplicate_hashes_yield_one_candidate` — two items same hash in `root/2016/03/14` → `GetCandidates().Count == 1`.
   - `Path_and_date_fallback_from_folders` — folders root→`2016`→`03`→`14`, item with `TakenDate=null` → candidate `RelPath=="2016/03/14/a.jpg"`, `TakenDate==new DateOnly(2016,3,14)`.
   - `Explicit_taken_date_wins_over_folder` — `TakenDate=2015-01-02` in folder `2016/03/14` → `2015-01-02`.
   - `Non_dated_folder_falls_back_to_created_at`.
+  - `Moving_item_to_other_date_folder_updates_date` (no EXIF date; re-upsert with new parent, `RebuildPaths()`).
   - `Items_outside_root_are_not_candidates`.
   - `Deleted_folder_hides_descendants` — `MarkDeleted(folder)` + `RebuildPaths()` → 0 candidates.
   - `Children_before_parents_still_resolve` — upsert item, then its folders, then `RebuildPaths()` → path resolved.
@@ -184,7 +185,7 @@ public void Format_strips_metadata(string? input, string expected) =>
 
 - [ ] **Step 1: Failing tests** (stub handler records requests, returns canned JSON):
   - `Delta_first_page_uses_folder_delta_url` → request `GET /me/drive/items/{root}/delta`; `null` link means initial.
-  - `Delta_parses_files_folders_deleted` — fixture with a folder, a jpeg (`photo.takenDateTime "2016-03-14T23:30:00Z"`, `photo.cameraMake`, `image.width/height`, `file.hashes.quickXorHash`, `file.mimeType`), a video, a `deleted` facet → expected `DeltaEntry` values; jpeg `TakenDate == 2016-03-14` (no TZ shift); hash prefers `quickXorHash`, falls back to `sha1Hash`, then `sha256Hash`.
+  - `Delta_parses_files_folders_deleted` — fixture with a folder, a jpeg (`photo.takenDateTime "2016-03-14T23:30:00Z"`, `photo.cameraMake`, `image.width/height`, `file.hashes.quickXorHash`, `file.mimeType`), a video, a `deleted` facet → expected `DeltaEntry` values; jpeg `TakenDate == 2016-03-14` (no TZ shift); hash prefers `quickXorHash`, falls back to `sha1Hash`, then `sha256Hash`, then `"id:" + itemId` (never null). Missing `image` facet → `Width`/`Height` null.
   - `Delta_returns_next_and_delta_links`.
   - `Delta_410_throws_ResyncRequired`.
   - `Throttled_429_waits_retry_after_and_retries` — first 429 `Retry-After: 7`, then 200 → delay callback received `7s`, 2 requests. `Gives_up_after_5_attempts` → `GraphUnavailableException`.
@@ -232,28 +233,28 @@ public void Format_strips_metadata(string? input, string expected) =>
   - `interface IRandomSource { double NextDouble(); int Next(int maxExclusive); }` + `sealed class SystemRandom : IRandomSource`
   - `IndexStore`: `void RecordShown(long photoId, string slotId, DateTimeOffset at)` (stores current epoch); `IReadOnlySet<long> GetShownInEpoch()`; `IReadOnlySet<long> GetShownSince(DateTimeOffset since)`; `int GetEpoch()`; `void IncrementEpoch()`
   - `sealed record PickResult(long PhotoId, bool IsOnThisDay)`
-  - `sealed class Picker(IndexStore store, IRandomSource rng) { PickResult? Pick(EligibilityRules rules, double pOnThisDay, DateOnly today, DateTimeOffset now, IReadOnlySet<long> busy); }`
+  - `sealed class Picker(IndexStore store, IRandomSource rng) { PickResult? Pick(EligibilityRules rules, double pOnThisDay, DateOnly today, DateTimeOffset now, DateTimeOffset startOfToday, IReadOnlySet<long> busy); }` — `today`/`startOfToday` are computed by the caller in the user's local time zone; `Pick` never records anything (callers call `RecordShown`)
 
 Algorithm (pin exactly):
 ```
 eligible = candidates where rules.IsEligible
 if eligible empty → null
 if rng.NextDouble() < pOnThisDay:
-    recent = GetShownSince(now - 30 days) ∪ GetShownSince(start of today) ∪ busy
+    recent = GetShownSince(now - 30 days) ∪ GetShownSince(startOfToday) ∪ busy
     pool = eligible where TakenDate.Year < today.Year and (Month,Day) == (today.Month,today.Day), minus recent
     (Feb 29 photos count for Feb 28 in non-leap years)
     if empty: pool = eligible where Year < today.Year and ISOWeek.GetWeekOfYear(TakenDate) == ISOWeek.GetWeekOfYear(today), minus recent
     if non-empty → PickResult(pool[rng.Next(pool.Count)], true)
 fresh = eligible − GetShownInEpoch() − busy
-if fresh.Count < 0.2 * eligible.Count: IncrementEpoch(); fresh = eligible − busy − GetShownSince(start of today)
+if fresh.Count <= 0.2 * eligible.Count: IncrementEpoch(); fresh = eligible − busy − GetShownSince(startOfToday)
 if fresh empty: fresh = eligible − busy; if empty → null
 → PickResult(fresh[rng.Next(fresh.Count)], false)
 ```
 (Candidates are ordered by `PhotoId` so `FixedRandom` tests are deterministic.)
 
 - [ ] **Step 1: Failing tests**
-  - Eligibility: `No_camera_excluded_when_required`, `Path_patterns_case_insensitive_glob` (`Pictures`-relative path `2020/01/01/Screenshots/x.png` matches `*/Screenshots/*`; `*/WhatsApp*/*` matches `WhatsApp Images`), `Min_long_edge_uses_max_of_width_height`, `Unknown_dimensions_are_ineligible_when_min_set`, `Orientation_filter`.
-  - Picker: `Returns_null_when_nothing_eligible`; `Random_pick_avoids_busy`; `Shuffle_bag_no_repeat_until_80_percent` (10 photos, 8 picks all distinct, 9th pick increments epoch); `On_this_day_prefers_same_month_day_prior_year`; `On_this_day_falls_back_to_iso_week_then_random`; `On_this_day_skips_photos_shown_in_last_30_days`; `On_this_day_ignores_current_year`; `Feb29_photo_eligible_on_Feb28_non_leap`.
+  - Eligibility: `No_camera_excluded_when_required`, `Path_patterns_case_insensitive_glob` (`Pictures`-relative path `2020/01/01/Screenshots/x.png` matches `*/Screenshots/*`; `*/WhatsApp*/*` matches `WhatsApp Images`), `Min_long_edge_uses_max_of_width_height`, `Unknown_dimensions_are_eligible` (min-resolution and orientation rules apply only when width/height are known), `Orientation_filter`.
+  - Picker: `Returns_null_when_nothing_eligible`; `Random_pick_avoids_busy`; `Shuffle_bag_no_repeat_until_80_percent` (10 photos; the test calls `RecordShown` after each pick; picks 1–8 all distinct and epoch unchanged; pick 9 sees `fresh.Count == 2 <= 2` and increments the epoch); `On_this_day_prefers_same_month_day_prior_year`; `On_this_day_falls_back_to_iso_week_then_random`; `On_this_day_skips_photos_shown_in_last_30_days`; `On_this_day_ignores_current_year`; `Feb29_photo_eligible_on_Feb28_non_leap`.
 - [ ] **Step 2:** run → FAIL.
 - [ ] **Step 3: Implement.** Glob → regex (`*` → `.*`, `?` → `.`, anchored, `RegexOptions.IgnoreCase`), matched against `"/" + RelPath` so leading `*/` matches top-level folders too.
 - [ ] **Step 4:** run → PASS.
@@ -268,9 +269,9 @@ if fresh empty: fresh = eligible − busy; if empty → null
 **Interfaces:**
 - Produces:
   - `static class ImageTools { (int W, int H)? Probe(byte[] data); (int W, int H) CoverSize(int srcW, int srcH, int targetW, int targetH); byte[] ResizeToJpeg(byte[] data, int w, int h, int quality = 90); }` — `CoverSize`: scale `s = min(1, max(tw/sw, th/sh))`, returns `(ceil(sw*s), ceil(sh*s))`. `Probe` returns null for undecodable data (e.g. HEIC).
-  - `sealed class ImageCache(string dir, IndexStore store, long capBytes) { string? TryGet(long photoId, int w, int h); string Put(long photoId, int w, int h, byte[] jpeg); IReadOnlySet<long> CachedPhotoIds(); void Evict(IReadOnlySet<long> pinned); }` — file name `{photoId}_{w}x{h}.jpg`; `TryGet` updates `last_access`; `Evict` removes least-recently-accessed unpinned files until total ≤ cap.
+  - `sealed record CachedRendition(long PhotoId, int W, int H, string Path)`; `sealed class ImageCache(string dir, IndexStore store, long capBytes) { string? TryGet(long photoId, int w, int h); CachedRendition Put(long photoId, int w, int h, byte[] jpeg); CachedRendition? TryGetAny(long photoId); IReadOnlyList<CachedRendition> All(); void Evict(IReadOnlySet<long> pinned); }` — file name `{photoId}_{w}x{h}.jpg`; `TryGet` updates `last_access`; `Evict` removes least-recently-accessed unpinned files until total ≤ cap.
   - `IndexStore`: `void UpsertCacheEntry(string file, long photoId, long bytes, DateTimeOffset at)`, `void TouchCacheEntry(string file, DateTimeOffset at)`, `IReadOnlyList<(string File, long PhotoId, long Bytes, DateTimeOffset LastAccess)> GetCacheEntries()`, `void DeleteCacheEntry(string file)`, `(int? W, int? H) GetPhotoSize(long photoId)`
-  - `sealed class ImageFetcher(IGraphClient graph, IndexStore store, ImageCache cache) { Task<string?> EnsureAsync(long photoId, int screenW, int screenH, CancellationToken ct); }` — returns cached file path or null (offline / undecodable / deleted).
+  - `sealed class ImageFetcher(IGraphClient graph, IndexStore store, ImageCache cache) { Task<CachedRendition?> EnsureAsync(long photoId, int screenW, int screenH, CancellationToken ct); }` — returns the cached rendition (with its actual rendition `W`/`H`) or null (offline / undecodable / deleted).
 
 Fetch rule: target `(rw, rh) = CoverSize(photoW, photoH, screenW, screenH)` (unknown photo size → `(screenW, screenH)`); cache hit on exact `(rw, rh)` key. Else `GetThumbnailAsync(item, rw, rh)`; accept if probed size covers ≥ 90% of `(rw, rh)` on both axes; else `GetContentAsync` → `Probe` null → return null; else `ResizeToJpeg(content, rw, rh)`. Write only the resized JPEG; never write the original. `GraphUnavailableException` → null.
 
@@ -279,11 +280,12 @@ Fetch rule: target `(rw, rh) = CoverSize(photoW, photoH, screenW, screenH)` (unk
   - `Uses_thumbnail_when_large_enough` → content never requested.
   - `Falls_back_to_original_when_thumbnail_small_and_writes_only_resized` → cached file dimensions = target; cache dir contains exactly one file.
   - `Undecodable_original_returns_null` (bytes `"ftypheic..."`).
+  - `Exif_rotated_original_is_resized_upright` (JPEG with EXIF orientation 6 → output is portrait).
   - `Offline_returns_null_and_writes_nothing`.
   - `Cache_hit_skips_graph`.
   - `Evict_respects_cap_and_pins` — cap 2 files' worth, 3 files, oldest pinned → newest-unpinned-but-older removed.
 - [ ] **Step 2:** run → FAIL.
-- [ ] **Step 3: Implement** with SkiaSharp (`SKBitmap.Decode`, `Resize` with `SKSamplingOptions(SKCubicResampler.Mitchell)`, `Encode(SKEncodedImageFormat.Jpeg, quality)`); writes via temp file + atomic rename.
+- [ ] **Step 3: Implement** with SkiaSharp: decode via `SKCodec.Create` and apply `codec.EncodedOrigin` (rotate/flip) **before** resizing, swapping width/height for 90°/270° origins, so locally resized originals are upright (`Probe` also reports oriented size); then `Resize` with `SKSamplingOptions(SKCubicResampler.Mitchell)`, `Encode(SKEncodedImageFormat.Jpeg, quality)`); writes via temp file + atomic rename.
 - [ ] **Step 4:** run → PASS.
 - [ ] **Step 5: Commit** `feat: rendition fetcher with thumbnail-first, resize fallback, LRU cache`
 
@@ -298,17 +300,19 @@ Fetch rule: target `(rw, rh) = CoverSize(photoW, photoH, screenW, screenH)` (unk
 - Produces:
   - `static class Rotation { bool IsDue(DateTimeOffset shownSince, DateTimeOffset now, int intervalMinutes, TimeZoneInfo tz); }` — `intervalMinutes >= 1440`: due when `localDate(now) - localDate(shownSince) >= intervalMinutes / 1440` days; else `now - shownSince >= interval`.
   - `static class Caption { string For(DateOnly taken, bool onThisDay); }`
-  - `sealed record SlotView(long? PhotoId, string? ImageUrl, string? TakenDate, bool IsOnThisDay, string? Caption, string State)` — `State ∈ {"ok","indexing","no_photos","offline"}`; `ImageUrl = "/image/{id}?w={w}&h={h}"`; `TakenDate` ISO `yyyy-MM-dd`.
+  - `sealed record SlotView(long? PhotoId, string? ImageUrl, string? TakenDate, bool IsOnThisDay, string? Caption, string State)` — `State ∈ {"ok","indexing","no_photos","offline"}`; `ImageUrl = "/image/{id}?w={rendition.W}&h={rendition.H}"` — always the actual cached rendition size, never the screen size; `TakenDate` ISO `yyyy-MM-dd`.
   - `IndexStore`: `SlotRow? GetSlot(string id)`, `void SaveSlot(SlotRow row)`, `IReadOnlyList<SlotRow> GetSlots()`, `int PruneSlots(DateTimeOffset seenBefore)`; `sealed record SlotRow(string Id, int IntervalMin, int Width, int Height, long? CurrentPhoto, bool CurrentOnThisDay, DateTimeOffset? ShownSince, long? NextPhoto, DateTimeOffset LastSeen)`
   - `sealed class SlotService(IndexStore store, Picker picker, ImageFetcher fetcher, ImageCache cache, Func<AppConfig> config, TimeProvider time, TimeZoneInfo tz)`:
+    - (`config` is a `Func<AppConfig>` so a reloaded config takes effect without restart)
     - `Task<SlotView> GetCurrentAsync(string slotId, int w, int h, int intervalMinutes, CancellationToken ct)` — upsert slot (w/h/interval/last_seen); rotate if no current, current no longer eligible/deleted, or `Rotation.IsDue`
     - `Task<SlotView> NextAsync(string slotId, CancellationToken ct)`; `Task NextAllAsync(CancellationToken ct)`
     - `Task ExcludeAsync(long photoId, CancellationToken ct)` — excludes, then rotates every slot showing it
     - `int ResetExclusions()`
     - `Func<bool> IsIndexing` property set by the host (for `"indexing"` state)
+    - `Task PendingPrefetch { get; }` — completes when all in-flight background prefetches finish (tests await it; never throws)
   - All mutations serialised with one `SemaphoreSlim`.
 
-Rotate = `picker.Pick(busy = other slots' current+next)`, then `fetcher.EnsureAsync`; on null fetch retry up to 5 different picks, then fall back to a random eligible photo in `cache.CachedPhotoIds()` (state `"offline"`), else keep current. On success: `RecordShown`, `SaveSlot` (prefer the slot's `NextPhoto` if set and still eligible), then pick+fetch a new `NextPhoto` in the background (fire-and-forget task observed for exceptions), then `cache.Evict(pinned = all slots' current+next)`. Prune slots with `LastSeen` older than 7 days on every `GetCurrentAsync`.
+Rotate = `picker.Pick(busy = other slots' current+next)`, then `fetcher.EnsureAsync`; on null fetch retry up to 5 different picks, then fall back to a random eligible photo among `cache.All()` renditions, using that rendition's own size in `ImageUrl` (state `"offline"`), else keep current. On success: `RecordShown`, `SaveSlot` (prefer the slot's `NextPhoto` if set and still eligible), then pick+fetch a new `NextPhoto` in the background (fire-and-forget task observed for exceptions), then `cache.Evict(pinned = all slots' current+next)`. Prune slots with `LastSeen` older than 7 days on every `GetCurrentAsync`.
 
 - [ ] **Step 1: Failing tests** (`FakeTimeProvider`, `TimeZoneInfo` built for `Europe/Berlin`)
   - Rotation: `Daily_rotates_after_local_midnight_not_24h` (shown 23:50 → due at 00:01); `Daily_not_due_same_day`; `Asleep_three_midnights_rotates_once` (Review Focus 4: one `IsDue` true, then after rotate not due); `Dst_change_day_still_one_rotation`; `Short_interval_elapsed`.
@@ -333,7 +337,7 @@ Details: `PublicClientApplicationBuilder.Create(clientId).WithAuthority("https:/
 
 - [ ] **Step 1: Failing test** `Null_client_id_is_NotConfigured_and_returns_no_token`.
 - [ ] **Step 2:** run → FAIL. **Step 3:** implement. **Step 4:** run → PASS.
-- [ ] **Step 5: Manual verification (needs the user's Azure client ID; ask the user before running):** after Task 11, `onedrive-wallpaper login` prints a device code; after approval `secret-tool search Product onedrive-wallpaper` shows an entry and no `msal.cache` plaintext file exists in the data dir.
+- [ ] **Step 5: Manual verification (needs the user's Azure client ID; ask the user before running):** after Task 11, also run a live index and report how many items lack width/height or hash; `onedrive-wallpaper login` prints a device code; after approval `secret-tool search Product onedrive-wallpaper` shows an entry; `msal.cache` in the data dir may exist (MSAL's change-detection dummy) but must not contain a token (`grep -c refresh_token` → 0).
 - [ ] **Step 6: Commit** `feat: MSAL device-code auth with keyring-only token cache`
 
 ---
@@ -345,7 +349,7 @@ Details: `PublicClientApplicationBuilder.Create(clientId).WithAuthority("https:/
 **Interfaces:**
 - Consumes: `SlotService`, `Indexer`, `ImageCache`, `IndexStore`, `ITokenProvider`, `AppConfig`
 - Produces:
-  - `static class ServiceHost { WebApplication Build(ServiceDeps deps, bool testServer = false); }` with `sealed record ServiceDeps(AppConfig Config, IndexStore Store, IGraphClient Graph, ITokenProvider Tokens, TimeProvider Time, TimeZoneInfo Zone, IRandomSource Random, string CacheDir)`
+  - `static class ServiceHost { WebApplication Build(ServiceDeps deps, Action<WebApplicationBuilder>? configure = null); }` (tests pass `b => b.WebHost.UseTestServer()`; `Microsoft.AspNetCore.TestHost` is referenced only by the test project) with `sealed record ServiceDeps(AppConfig Config, IndexStore Store, IGraphClient Graph, ITokenProvider Tokens, TimeProvider Time, TimeZoneInfo Zone, IRandomSource Random, string CacheDir)`
   - `sealed class IndexerWorker : BackgroundService` — sync on start then every `DeltaPollMinutes`; `void RequestFullReindex()`; exposes `bool IsIndexing`, `DateTimeOffset? LastSync`, `string? LastError`; skips (and records `LastError`) while auth state ≠ `SignedIn` or `RootPath` null, rechecking every 60 s.
   - Endpoints (JSON camelCase):
     - `GET /status` → `{ version, authState, rootPath, indexing, indexedCount, eligibleCount, excludedCount, lastSync, lastError, slots: [{ id, photoId, lastSeen }] }`
@@ -354,7 +358,7 @@ Details: `PublicClientApplicationBuilder.Create(clientId).WithAuthority("https:/
     - `POST /photo/{photoId}/exclude` → 204
     - `POST /excluded/reset` → `{ reset: n }`
     - `POST /reindex` → 202
-    - `GET /image/{photoId}?w=&h=` → `image/jpeg` from cache, `Cache-Control: max-age=86400`; 404 if not cached (never fetches)
+    - `GET /image/{photoId}?w=&h=` → `image/jpeg` from cache (exact `w`×`h` rendition, else `TryGetAny`), `Cache-Control: max-age=86400`; 404 if not cached (never fetches)
   - POST without `X-OneDrive-Wallpaper: 1` → 403. Bind `http://127.0.0.1:{Port}`.
 
 - [ ] **Step 1: Failing tests** (TestServer, `FakeGraphClient`, `FakeTokenProvider(SignedIn)`)
@@ -372,8 +376,8 @@ Details: `PublicClientApplicationBuilder.Create(clientId).WithAuthority("https:/
 - Consumes: `ServiceHost`, `MsalTokenProvider`, `ConfigStore`, `AppPaths`, `GraphClient`, API from Task 10
 - Produces: `static class Commands { RootCommand Build(CliEnv env); }` where `sealed record CliEnv(TextReader In, TextWriter Out, TextWriter Err, AppPaths Paths, Func<int, ServiceApiClient> Api)`; `sealed class ServiceApiClient(HttpClient http)` with `GetStatusAsync`, `NextAsync(string? slot)`, `ExcludeCurrentAsync(string slot)`, `ResetExclusionsAsync`, `ReindexAsync`.
 
-Commands (System.CommandLine 2.x): `serve`; `login`; `logout`; `status`; `next [--slot ID]` (no slot → `POST /slots/next`); `exclude-current [--slot ID]` (no slot and exactly one slot → that slot; several → exit 2 listing slot ids); `excluded reset`; `reindex`; `--version` → `VersionInfo.Display`.
-`login`: if `ClientId` empty prompt `Azure app client ID: `; device code via `MsalTokenProvider`; prompt `OneDrive photo folder (e.g. Pictures/Camera Roll): ` (default current `RootPath`); verify with `ResolveFolderIdAsync`; save config; if the service responds, `POST /reindex`. Service not running → commands other than `serve`/`login`/`logout` print `Service not running. Start it with: systemctl --user start onedrive-wallpaper` and exit 3.
+Commands (System.CommandLine 2.x): `serve`; `login`; `logout`; `status`; `next [--slot ID]` (no slot → `POST /slots/next`); `exclude-current [--slot ID]` (no slot and exactly one slot → that slot; several → exit 2 listing slot ids); `excluded reset`; `reindex`; `--version` is System.CommandLine's built-in `RootCommand` option (do **not** add another — duplicate alias throws); it prints the informational version, which equals `VersionInfo.Display` because `IncludeSourceRevisionInInformationalVersion=false`.
+`login`: if `ClientId` empty prompt `Azure app client ID: `; device code via `MsalTokenProvider`; prompt `OneDrive photo folder (e.g. Pictures/Camera Roll): ` (default current `RootPath`); verify with `ResolveFolderIdAsync`; save config; then if `systemctl --user is-active onedrive-wallpaper` succeeds, run `systemctl --user restart onedrive-wallpaper` (the running service only reads config and creates its token provider at start-up) and print that it was restarted. Service not running → commands other than `serve`/`login`/`logout` print `Service not running. Start it with: systemctl --user start onedrive-wallpaper` and exit 3.
 
 - [ ] **Step 1: Failing tests:** `Status_prints_human_summary` (fake API handler), `Exclude_current_requires_slot_when_several`, `Service_down_exits_3_with_hint`, `Version_prints_display`.
 - [ ] **Step 2:** run → FAIL. **Step 3:** implement. **Step 4:** run → PASS.
@@ -402,7 +406,7 @@ Config keys (`main.xml`, group `General`): `SlotId` String `""`; `IntervalMinute
 `config.qml` (`Kirigami.FormLayout`): `cfg_IntervalMinutes` ComboBox (15 min, 1 h, 6 h, 1 day = 15/60/360/1440); `cfg_FillMode` ComboBox; `cfg_ShowCaption` CheckBox; `cfg_ServicePort` SpinBox; status line from `GET /status` (“Signed in · 23,410 photos indexed · 19,882 eligible”, or “Not signed in — run `onedrive-wallpaper login`”, or “Service not running — `systemctl --user start onedrive-wallpaper`”); button “Reset excluded photos (N)” → `POST /excluded/reset`, disabled when N = 0.
 
 - [ ] **Step 1: Lint locally:** `/usr/lib/qt6/bin/qmllint plugin/contents/ui/*.qml` with Plasma-module import warnings disabled (check exact flags in `qmllint --help`; e.g. `-I` for import paths if available locally) → no syntax errors.
-- [ ] **Step 2: CI lint job:** `sudo apt-get install -y qt6-declarative-dev-tools shellcheck`; run the same qmllint command (Plasma modules are not available on the runner, so only import/unqualified categories are disabled); fail on any remaining warning.
+- [ ] **Step 2: CI lint job:** Ubuntu 24.04 ships Qt 6.4 without Plasma modules or `QtQuick.Effects`, so CI does a **syntax-only** check: `sudo apt-get install -y qt6-declarative-dev-tools shellcheck`, then `/usr/lib/qt6/bin/qmlformat` on each QML file (non-zero exit on parse errors) with output discarded. Full `qmllint` stays a local step (Step 1).
 - [ ] **Step 3: Manual verification (local):** `kpackagetool6 -t Plasma/Wallpaper -i plugin` (or `-u`), choose *OneDrive Photos* for one screen; with the service running and signed in, a photo appears with caption; right-click shows both actions; two screens show different photos; stopping the service keeps the image.
 - [ ] **Step 4: Commit** `feat: Plasma 6 wallpaper plugin`
 
@@ -428,8 +432,8 @@ RestartSec=10
 WantedBy=graphical-session.target
 ```
 
-`install.sh` (`set -euo pipefail`, no root, refuses to run as root): if `bin/onedrive-wallpaper` exists next to the script (release archive) → copy it to `~/.local/lib/onedrive-wallpaper/`; else if `src/OneDriveWallpaper` exists → `dotnet publish src/OneDriveWallpaper -c Release -o ~/.local/lib/onedrive-wallpaper` (framework-dependent). Symlink `~/.local/bin/onedrive-wallpaper`; install unit to `~/.config/systemd/user/`; `systemctl --user daemon-reload && systemctl --user enable --now onedrive-wallpaper` (restart if already active); `kpackagetool6 -t Plasma/Wallpaper -u plugin || kpackagetool6 -t Plasma/Wallpaper -i plugin`. Print next steps (`onedrive-wallpaper login`, then pick “OneDrive Photos” in Desktop and Wallpaper settings). Warn if `~/.local/bin` is not on `PATH`.
-`uninstall.sh [--purge]`: disable/stop unit, remove unit, symlink, lib dir, `kpackagetool6 -t Plasma/Wallpaper -r io.github.michaelsl.onedrivephotos`; `--purge` also removes config, data and cache dirs and runs `onedrive-wallpaper logout` first if available.
+`install.sh` (`set -euo pipefail`, no root, refuses to run as root): if `bin/onedrive-wallpaper` exists next to the script (release archive) → copy it to `~/.local/lib/onedrive-wallpaper/`; else if `src/OneDriveWallpaper` exists → `dotnet publish src/OneDriveWallpaper -c Release -o ~/.local/lib/onedrive-wallpaper` (framework-dependent) and write a drop-in `~/.config/systemd/user/onedrive-wallpaper.service.d/dotnet.conf` with `Environment=DOTNET_ROOT=<dirname of readlink -f $(command -v dotnet)>` (systemd user services don't see a `~/.dotnet` PATH). Symlink `~/.local/bin/onedrive-wallpaper`; install unit to `~/.config/systemd/user/`; `systemctl --user daemon-reload && systemctl --user enable --now onedrive-wallpaper` (restart if already active); `kpackagetool6 -t Plasma/Wallpaper -u plugin || kpackagetool6 -t Plasma/Wallpaper -i plugin`. Print next steps (`onedrive-wallpaper login`, then pick “OneDrive Photos” in Desktop and Wallpaper settings). Warn if `~/.local/bin` is not on `PATH`.
+`uninstall.sh [--purge]`: disable/stop unit, remove unit and its `.service.d` drop-in dir, symlink, lib dir, `kpackagetool6 -t Plasma/Wallpaper -r io.github.michaelsl.onedrivephotos`; `--purge` also removes config, data and cache dirs and runs `onedrive-wallpaper logout` first if available.
 
 - [ ] **Step 1:** `shellcheck install.sh uninstall.sh` → clean. Add to CI lint job.
 - [ ] **Step 2: Manual verification:** `./install.sh` from the repo → `systemctl --user status onedrive-wallpaper` active, `onedrive-wallpaper status` responds, plugin listed by `kpackagetool6 -t Plasma/Wallpaper -l`. `./uninstall.sh` removes all; re-run `./install.sh` is idempotent.
