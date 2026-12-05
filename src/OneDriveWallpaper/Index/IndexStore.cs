@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Globalization;
-using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 
 namespace OneDriveWallpaper.Index;
 
 /// <summary>SQLite-backed index of OneDrive folders, items and deduplicated photos. Thread-safe.</summary>
-public sealed partial class IndexStore : IDisposable
+public sealed class IndexStore : IDisposable
 {
     private const string Iso = "O";
 
     private readonly SqliteConnection _db;
     private readonly object _lock = new();
+    private readonly Dictionary<string, SqliteCommand> _cached = [];
+    private Batch? _batch;
+    private SqliteTransaction? _tx;
 
     public IndexStore(string dbPath)
     {
@@ -19,6 +21,7 @@ public sealed partial class IndexStore : IDisposable
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         _db = Open(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
         Exec("PRAGMA journal_mode = WAL");
+        Exec("PRAGMA synchronous = NORMAL");
         Initialize();
     }
 
@@ -39,7 +42,103 @@ public sealed partial class IndexStore : IDisposable
 
     public void Dispose()
     {
-        lock (_lock) _db.Dispose();
+        lock (_lock)
+        {
+            foreach (var c in _cached.Values) c.Dispose();
+            _cached.Clear();
+            _db.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Starts a bulk-write batch: takes the store lock until the batch is disposed and wraps all writes in one
+    /// transaction. Call <see cref="Batch.Commit"/> to keep the writes; disposing without it rolls back.
+    /// A batch must be created, used and disposed on a single thread; other threads block until it ends.
+    /// </summary>
+    public Batch BeginBatch()
+    {
+        Monitor.Enter(_lock);
+        try
+        {
+            if (_batch is not null) throw new InvalidOperationException("A batch is already active.");
+            _tx = _db.BeginTransaction();
+            _batch = new Batch(this, _tx);
+            return _batch;
+        }
+        catch
+        {
+            Monitor.Exit(_lock);
+            throw;
+        }
+    }
+
+    public sealed class Batch : IDisposable
+    {
+        private readonly IndexStore _store;
+        private readonly SqliteTransaction _tx;
+        private bool _done;
+
+        internal Batch(IndexStore store, SqliteTransaction tx) { _store = store; _tx = tx; }
+
+        public void Commit()
+        {
+            if (_done) throw new InvalidOperationException("Batch already finished.");
+            _tx.Commit();
+            _done = true;
+        }
+
+        public void Dispose()
+        {
+            if (_store._batch != this) return;
+            _tx.Dispose(); // rolls back when not committed
+            _store._batch = null;
+            _store._tx = null;
+            _done = true;
+            Monitor.Exit(_store._lock);
+        }
+    }
+
+    private void InTx(Action action)
+    {
+        lock (_lock)
+        {
+            if (_batch is not null) { action(); return; }
+            using var tx = _db.BeginTransaction();
+            _tx = tx;
+            try { action(); tx.Commit(); }
+            finally { _tx = null; }
+        }
+    }
+
+    private int ExecCached(string sql, params (string, object?)[] args)
+    {
+        if (!_cached.TryGetValue(sql, out var cmd))
+        {
+            cmd = _db.CreateCommand();
+            cmd.CommandText = sql;
+            foreach (var (n, _) in args) cmd.Parameters.Add(new SqliteParameter(n, null));
+            cmd.Prepare();
+            _cached[sql] = cmd;
+        }
+        cmd.Transaction = _tx;
+        foreach (var (n, v) in args) cmd.Parameters[n].Value = v ?? DBNull.Value;
+        return cmd.ExecuteNonQuery();
+    }
+
+    private object? ScalarCached(string sql, params (string, object?)[] args)
+    {
+        if (!_cached.TryGetValue(sql, out var cmd))
+        {
+            cmd = _db.CreateCommand();
+            cmd.CommandText = sql;
+            foreach (var (n, _) in args) cmd.Parameters.Add(new SqliteParameter(n, null));
+            cmd.Prepare();
+            _cached[sql] = cmd;
+        }
+        cmd.Transaction = _tx;
+        foreach (var (n, v) in args) cmd.Parameters[n].Value = v ?? DBNull.Value;
+        var r = cmd.ExecuteScalar();
+        return r is DBNull ? null : r;
     }
 
     private void Initialize()
@@ -76,6 +175,7 @@ public sealed partial class IndexStore : IDisposable
     {
         var cmd = _db.CreateCommand();
         cmd.CommandText = sql;
+        cmd.Transaction = _tx;
         foreach (var (n, v) in args) cmd.Parameters.AddWithValue(n, v ?? DBNull.Value);
         return cmd;
     }
@@ -106,7 +206,7 @@ public sealed partial class IndexStore : IDisposable
     public void UpsertFolder(string id, string name, string? parentId)
     {
         lock (_lock)
-            Exec("""
+            ExecCached("""
                 INSERT INTO folders(id, name, parent_id, deleted) VALUES($id, $n, $p, 0)
                 ON CONFLICT(id) DO UPDATE SET name = $n, parent_id = $p, deleted = 0
                 """, ("$id", id), ("$n", name), ("$p", parentId));
@@ -114,12 +214,13 @@ public sealed partial class IndexStore : IDisposable
 
     public void UpsertItem(DriveItemRecord item)
     {
-        lock (_lock)
+        if (string.IsNullOrWhiteSpace(item.Hash))
+            throw new ArgumentException("Item hash must not be empty.", nameof(item));
+        InTx(() =>
         {
-            using var tx = _db.BeginTransaction();
-            Exec("INSERT OR IGNORE INTO photos(hash) VALUES($h)", ("$h", item.Hash));
-            var photoId = (long)Scalar("SELECT id FROM photos WHERE hash = $h", ("$h", item.Hash))!;
-            Exec("""
+            ExecCached("INSERT OR IGNORE INTO photos(hash) VALUES($h)", ("$h", item.Hash));
+            var photoId = (long)ScalarCached("SELECT id FROM photos WHERE hash = $h", ("$h", item.Hash))!;
+            ExecCached("""
                 INSERT INTO items(id, photo_id, parent_id, name, mime, width, height, exif_taken_date, created_at, has_camera, size, deleted)
                 VALUES($id, $ph, $p, $n, $m, $w, $ht, $x, $c, $cam, $s, 0)
                 ON CONFLICT(id) DO UPDATE SET photo_id = $ph, parent_id = $p, name = $n, mime = $m, width = $w, height = $ht,
@@ -128,79 +229,61 @@ public sealed partial class IndexStore : IDisposable
                 ("$id", item.Id), ("$ph", photoId), ("$p", item.ParentId), ("$n", item.Name), ("$m", item.MimeType),
                 ("$w", item.Width), ("$ht", item.Height), ("$x", item.TakenDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
                 ("$c", item.CreatedAt.ToString(Iso, CultureInfo.InvariantCulture)), ("$cam", item.HasCamera ? 1 : 0), ("$s", item.Size));
-            tx.Commit();
-        }
+        });
     }
 
     public void MarkDeleted(string id)
     {
-        lock (_lock)
+        InTx(() =>
         {
-            Exec("UPDATE items SET deleted = 1 WHERE id = $id", ("$id", id));
-            Exec("UPDATE folders SET deleted = 1 WHERE id = $id", ("$id", id));
-        }
+            ExecCached("UPDATE items SET deleted = 1 WHERE id = $id", ("$id", id));
+            ExecCached("UPDATE folders SET deleted = 1 WHERE id = $id", ("$id", id));
+        });
     }
 
     public void RebuildPaths()
     {
-        lock (_lock)
+        InTx(() =>
         {
-            using var tx = _db.BeginTransaction();
+            Exec("DROP TABLE IF EXISTS temp.tree");
+            Exec("CREATE TEMP TABLE tree(id TEXT PRIMARY KEY, path TEXT NOT NULL) WITHOUT ROWID");
             Exec("UPDATE items SET rel_path = NULL");
             var root = GetMeta("root");
             if (root is not null)
             {
                 Exec("""
-                    WITH RECURSIVE tree(id, path) AS (
+                    WITH RECURSIVE t(id, path) AS (
                         SELECT $root, ''
                         UNION ALL
-                        SELECT f.id, tree.path || f.name || '/' FROM folders f JOIN tree ON f.parent_id = tree.id WHERE f.deleted = 0)
-                    UPDATE items SET rel_path = (SELECT tree.path FROM tree WHERE tree.id = items.parent_id) || items.name
-                    WHERE items.deleted = 0 AND items.parent_id IN (SELECT id FROM tree)
+                        SELECT f.id, t.path || f.name || '/' FROM folders f JOIN t ON f.parent_id = t.id WHERE f.deleted = 0)
+                    INSERT OR IGNORE INTO tree SELECT id, path FROM t
                     """, ("$root", root));
+                Exec("""
+                    UPDATE items SET rel_path = tree.path || items.name
+                    FROM tree WHERE tree.id = items.parent_id AND items.deleted = 0
+                    """);
             }
-
-            var updates = new List<(string Id, string? Date)>();
-            using (var cmd = Cmd("SELECT id, exif_taken_date, rel_path, created_at FROM items", []))
-            using (var r = cmd.ExecuteReader())
-            {
-                while (r.Read())
-                {
-                    var exif = r.IsDBNull(1) ? null : r.GetString(1);
-                    var rel = r.IsDBNull(2) ? null : r.GetString(2);
-                    var created = DateTimeOffset.Parse(r.GetString(3), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
-                    var date = exif ?? DateFromPath(rel)?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
-                        ?? DateOnly.FromDateTime(created.DateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                    updates.Add((r.GetString(0), date));
-                }
-            }
-            foreach (var (id, date) in updates)
-                Exec("UPDATE items SET taken_date = $d WHERE id = $id", ("$d", date), ("$id", id));
-            tx.Commit();
-        }
+            // exif date, else a valid YYYY/MM/DD path prefix, else the wall-clock date of created_at.
+            Exec("""
+                UPDATE items SET taken_date = COALESCE(
+                    exif_taken_date,
+                    CASE WHEN rel_path GLOB '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/*'
+                          AND date(replace(substr(rel_path, 1, 10), '/', '-')) = replace(substr(rel_path, 1, 10), '/', '-')
+                         THEN replace(substr(rel_path, 1, 10), '/', '-') END,
+                    substr(created_at, 1, 10))
+                """);
+            Exec("DROP TABLE temp.tree");
+        });
     }
-
-    private static DateOnly? DateFromPath(string? rel)
-    {
-        if (rel is null) return null;
-        var m = DatePrefix().Match(rel);
-        return m.Success && DateOnly.TryParseExact(m.Groups[1].Value + "-" + m.Groups[2].Value + "-" + m.Groups[3].Value,
-            "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d) ? d : null;
-    }
-
-    [GeneratedRegex(@"^(\d{4})/(\d{2})/(\d{2})/")]
-    private static partial Regex DatePrefix();
 
     public void ResetIndex()
     {
-        lock (_lock)
+        InTx(() =>
         {
-            using var tx = _db.BeginTransaction();
             Exec("DELETE FROM items");
             Exec("DELETE FROM folders");
             SetMeta("delta_link", null);
-            tx.Commit();
-        }
+        });
     }
 
     private const string RepresentativeFilter = """
@@ -258,6 +341,6 @@ public sealed partial class IndexStore : IDisposable
     public string? GetItemIdForPhoto(long photoId)
     {
         lock (_lock)
-            return Scalar("SELECT MIN(id) FROM items WHERE photo_id = $p AND deleted = 0 AND rel_path IS NOT NULL", ("$p", photoId)) as string;
+            return Scalar($"SELECT i.id FROM items i WHERE {RepresentativeFilter} AND i.photo_id = $p", ("$p", photoId)) as string;
     }
 }

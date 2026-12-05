@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using OneDriveWallpaper.Index;
+using System.Diagnostics;
 using Xunit;
 
 namespace OneDriveWallpaper.Tests;
@@ -257,5 +258,66 @@ public sealed class IndexStoreTests
         {
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
+    }
+
+    [Fact]
+    public void RebuildPaths_scales_linearly()
+    {
+        using var s = NewStore();
+        using (var batch = s.BeginBatch())
+        {
+            for (var f = 0; f < 26; f++)
+            {
+                s.UpsertFolder($"top{f}", $"T{f}", "root");
+                for (var k = 0; k < 1000; k++) s.UpsertFolder($"f{f}-{k}", $"S{k}", $"top{f}");
+            }
+            for (var n = 0; n < 50_000; n++)
+                s.UpsertItem(Item($"i{n}", $"f{n % 26}-{n % 1000}", $"p{n}.jpg", hash: $"h{n}"));
+            batch.Commit();
+        }
+        var sw = Stopwatch.StartNew();
+        s.RebuildPaths();
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"RebuildPaths took {sw.Elapsed}");
+        Assert.Equal((50_000, 0), s.GetCounts());
+    }
+
+    [Fact]
+    public void Batch_of_20k_upserts_is_fast()
+    {
+        using var s = NewStore();
+        var sw = Stopwatch.StartNew();
+        using (var batch = s.BeginBatch())
+        {
+            for (var n = 0; n < 20_000; n++) s.UpsertItem(Item($"i{n}", "root", $"p{n}.jpg", hash: $"h{n}"));
+            batch.Commit();
+        }
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"batch took {sw.Elapsed}");
+        s.RebuildPaths();
+        Assert.Equal(20_000, s.GetCandidates().Count);
+    }
+
+    [Fact]
+    public void Batch_disposed_without_commit_writes_nothing()
+    {
+        using var s = NewStore();
+        using (s.BeginBatch())
+        {
+            s.UpsertFolder("x", "X", "root");
+            s.UpsertItem(Item("i1", "x"));
+        }
+        s.RebuildPaths();
+        Assert.Empty(s.GetCandidates());
+        s.UpsertItem(Item("i2", "root", hash: "h2")); // store still usable after rollback
+        s.RebuildPaths();
+        Assert.Single(s.GetCandidates());
+    }
+
+    [Fact]
+    public void Empty_hash_is_rejected()
+    {
+        using var s = NewStore();
+        Assert.Throws<ArgumentException>(() => s.UpsertItem(Item("i1", "root", hash: " ")));
     }
 }
