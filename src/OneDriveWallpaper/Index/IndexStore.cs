@@ -62,7 +62,7 @@ public sealed class IndexStore : IDisposable
         {
             if (_batch is not null) throw new InvalidOperationException("A batch is already active.");
             _tx = _db.BeginTransaction();
-            _batch = new Batch(this, _tx);
+            _batch = new Batch(this, _tx, Environment.CurrentManagedThreadId);
             return _batch;
         }
         catch
@@ -76,24 +76,40 @@ public sealed class IndexStore : IDisposable
     {
         private readonly IndexStore _store;
         private readonly SqliteTransaction _tx;
-        private bool _done;
+        private readonly int _ownerThread;
 
-        internal Batch(IndexStore store, SqliteTransaction tx) { _store = store; _tx = tx; }
+        internal Batch(IndexStore store, SqliteTransaction tx, int ownerThread)
+        {
+            _store = store;
+            _tx = tx;
+            _ownerThread = ownerThread;
+        }
+
+        internal bool Open { get; private set; } = true;
+
+        private void CheckThread()
+        {
+            if (Environment.CurrentManagedThreadId != _ownerThread)
+                throw new InvalidOperationException("A batch must be used and disposed on the thread that created it.");
+        }
 
         public void Commit()
         {
-            if (_done) throw new InvalidOperationException("Batch already finished.");
+            CheckThread();
+            if (_store._batch != this || !Open) throw new InvalidOperationException("Batch already finished.");
             _tx.Commit();
-            _done = true;
+            Open = false;
+            _store._tx = null; // later calls before Dispose run as normal autocommit/own transactions
         }
 
         public void Dispose()
         {
+            CheckThread();
             if (_store._batch != this) return;
+            Open = false;
             _tx.Dispose(); // rolls back when not committed
             _store._batch = null;
             _store._tx = null;
-            _done = true;
             Monitor.Exit(_store._lock);
         }
     }
@@ -102,7 +118,7 @@ public sealed class IndexStore : IDisposable
     {
         lock (_lock)
         {
-            if (_batch is not null) { action(); return; }
+            if (_batch is { Open: true }) { action(); return; }
             using var tx = _db.BeginTransaction();
             _tx = tx;
             try { action(); tx.Commit(); }
@@ -268,6 +284,7 @@ public sealed class IndexStore : IDisposable
                 UPDATE items SET taken_date = COALESCE(
                     exif_taken_date,
                     CASE WHEN rel_path GLOB '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/*'
+                          AND substr(rel_path, 1, 4) <> '0000'
                           AND date(replace(substr(rel_path, 1, 10), '/', '-')) = replace(substr(rel_path, 1, 10), '/', '-')
                          THEN replace(substr(rel_path, 1, 10), '/', '-') END,
                     substr(created_at, 1, 10))

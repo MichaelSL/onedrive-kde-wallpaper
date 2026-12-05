@@ -320,4 +320,71 @@ public sealed class IndexStoreTests
         using var s = NewStore();
         Assert.Throws<ArgumentException>(() => s.UpsertItem(Item("i1", "root", hash: " ")));
     }
+
+    [Fact]
+    public void Batch_used_from_other_thread_throws_and_store_stays_usable()
+    {
+        using var s = NewStore();
+        var batch = s.BeginBatch();
+        s.UpsertFolder("x", "X", "root");
+        Exception? onOther = null;
+        var t = new Thread(() =>
+        {
+            try { batch.Dispose(); } catch (Exception e) { onOther = e; }
+        });
+        t.Start();
+        t.Join();
+        Assert.IsType<InvalidOperationException>(onOther);
+        Exception? commitOther = null;
+        t = new Thread(() =>
+        {
+            try { batch.Commit(); } catch (Exception e) { commitOther = e; }
+        });
+        t.Start();
+        t.Join();
+        Assert.IsType<InvalidOperationException>(commitOther);
+
+        batch.Commit();
+        batch.Dispose();
+
+        Exception? failure = null;
+        t = new Thread(() =>
+        {
+            try { s.UpsertItem(Item("i1", "x")); s.RebuildPaths(); Assert.Single(s.GetCandidates()); }
+            catch (Exception e) { failure = e; }
+        });
+        t.Start();
+        Assert.True(t.Join(TimeSpan.FromSeconds(5)), "store deadlocked");
+        Assert.Null(failure);
+    }
+
+    [Fact]
+    public void Calls_after_commit_before_dispose_run_normally()
+    {
+        using var s = NewStore();
+        using var batch = s.BeginBatch();
+        s.UpsertFolder("x", "X", "root");
+        batch.Commit();
+        s.UpsertItem(Item("i1", "x"));
+        s.RebuildPaths();
+        Assert.Single(s.GetCandidates());
+        Assert.Throws<InvalidOperationException>(batch.Commit);
+    }
+
+    [Fact]
+    public void Invalid_path_dates_fall_back_to_created_at()
+    {
+        using var s = NewStore();
+        foreach (var (y, m, d) in new[] { ("2016", "13", "45"), ("2015", "02", "29"), ("0000", "01", "01") })
+        {
+            s.UpsertFolder("y" + y + m, y, "root");
+            s.UpsertFolder("m" + y + m, m, "y" + y + m);
+            s.UpsertFolder("d" + y + m, d, "m" + y + m);
+            s.UpsertItem(Item("i" + y + m, "d" + y + m, hash: "h" + y + m));
+        }
+        s.RebuildPaths();
+        var c = s.GetCandidates();
+        Assert.Equal(3, c.Count);
+        Assert.All(c, x => Assert.Equal(new DateOnly(2020, 5, 6), x.TakenDate));
+    }
 }
