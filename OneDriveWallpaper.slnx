@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/OneDriveWallpaper/OneDriveWallpaper.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/OneDriveWallpaper.Tests/OneDriveWallpaper.Tests.csproj" />
+  </Folder>
+</Solution>
