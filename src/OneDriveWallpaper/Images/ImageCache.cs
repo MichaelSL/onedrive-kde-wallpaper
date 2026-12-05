@@ -4,12 +4,18 @@ using OneDriveWallpaper.Index;
 
 namespace OneDriveWallpaper.Images;
 
+/// <summary>
+/// A cached rendition. <c>W</c>/<c>H</c> are the cache key (the cover size computed from the index dimensions),
+/// not necessarily the pixel size of the file; consumers only need a stable key.
+/// </summary>
 public sealed record CachedRendition(long PhotoId, int W, int H, string Path);
 
 /// <summary>Bounded on-disk cache of screen-sized JPEG renditions, tracked in the index database. Thread-safe.</summary>
 public sealed class ImageCache
 {
     private const string TempSuffix = ".tmp";
+
+    private static readonly TimeSpan StaleTemp = TimeSpan.FromHours(1);
 
     private readonly string _dir;
     private readonly IndexStore _store;
@@ -51,7 +57,7 @@ public sealed class ImageCache
         {
             var name = FileName(photoId, w, h);
             var path = System.IO.Path.Combine(_dir, name);
-            if (!File.Exists(path)) return null;
+            if (!File.Exists(path) || !_store.GetCacheEntries().Any(e => e.File == name)) return null;
             _store.TouchCacheEntry(name, _time.GetUtcNow());
             return path;
         }
@@ -120,7 +126,13 @@ public sealed class ImageCache
             foreach (var path in Directory.EnumerateFiles(_dir))
             {
                 var name = System.IO.Path.GetFileName(path);
-                if (name.EndsWith(TempSuffix, StringComparison.Ordinal) || known.Contains(name)) continue;
+                if (known.Contains(name)) continue;
+                if (name.EndsWith(TempSuffix, StringComparison.Ordinal))
+                {
+                    // Temp files of in-flight writes are left alone; stale ones are leftovers from a crash.
+                    if (_time.GetUtcNow() - File.GetLastWriteTimeUtc(path) > StaleTemp) TryDelete(path);
+                    continue;
+                }
                 TryDelete(path);
             }
 

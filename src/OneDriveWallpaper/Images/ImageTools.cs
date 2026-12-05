@@ -21,21 +21,29 @@ public static class ImageTools
     /// <summary>Smallest size covering the target with the photo's aspect ratio; never upscales.</summary>
     public static (int W, int H) CoverSize(int srcW, int srcH, int targetW, int targetH)
     {
+        if (srcW <= 0 || srcH <= 0 || targetW <= 0 || targetH <= 0)
+            throw new ArgumentOutOfRangeException(nameof(srcW), "Dimensions must be positive.");
         var s = Math.Min(1.0, Math.Max((double)targetW / srcW, (double)targetH / srcH));
         return ((int)Math.Ceiling(srcW * s), (int)Math.Ceiling(srcH * s));
     }
 
-    /// <summary>Decodes, applies the EXIF orientation, resizes to exactly (w, h) and encodes as JPEG.</summary>
-    public static byte[] ResizeToJpeg(byte[] data, int w, int h, int quality = 90)
+    /// <summary>Decodes, applies the EXIF orientation, resizes to exactly (w, h) and encodes as JPEG. Returns null when the data cannot be fully decoded.</summary>
+    public static byte[]? ResizeToJpeg(byte[] data, int w, int h, int quality = 90)
     {
-        using var codec = SKCodec.Create(new SKMemoryStream(data)) ?? throw new InvalidDataException("Undecodable image.");
-        using var bitmap = SKBitmap.Decode(codec) ?? throw new InvalidDataException("Undecodable image.");
-        using var upright = Orient(bitmap, codec.EncodedOrigin);
-        using var resized = upright.Resize(new SKImageInfo(w, h), new SKSamplingOptions(SKCubicResampler.Mitchell))
-            ?? throw new InvalidOperationException("Resize failed.");
-        using var image = SKImage.FromBitmap(resized);
-        using var encoded = image.Encode(SKEncodedImageFormat.Jpeg, quality) ?? throw new InvalidOperationException("Encode failed.");
-        return encoded.ToArray();
+        try
+        {
+            using var codec = SKCodec.Create(new SKMemoryStream(data));
+            if (codec is null) return null;
+            using var bitmap = new SKBitmap(codec.Info);
+            if (codec.GetPixels(bitmap.Info, bitmap.GetPixels()) != SKCodecResult.Success) return null;
+            using var upright = Orient(bitmap, codec.EncodedOrigin);
+            using var resized = upright.Resize(new SKImageInfo(w, h), new SKSamplingOptions(SKCubicResampler.Mitchell));
+            if (resized is null) return null;
+            using var image = SKImage.FromBitmap(resized);
+            using var encoded = image.Encode(SKEncodedImageFormat.Jpeg, quality);
+            return encoded?.ToArray();
+        }
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException or InvalidDataException) { return null; }
     }
 
     private static bool Swaps(SKEncodedOrigin o) =>

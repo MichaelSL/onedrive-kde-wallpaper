@@ -11,6 +11,7 @@ public sealed class ImageFetcher(IGraphClient graph, IndexStore store, ImageCach
 
     public async Task<CachedRendition?> EnsureAsync(long photoId, int screenW, int screenH, CancellationToken ct)
     {
+        if (screenW <= 0 || screenH <= 0) return null;
         var itemId = store.GetItemIdForPhoto(photoId);
         if (itemId is null) return null;
 
@@ -27,8 +28,11 @@ public sealed class ImageFetcher(IGraphClient graph, IndexStore store, ImageCach
                 return cache.Put(photoId, rw, rh, thumb);
 
             var content = await graph.GetContentAsync(itemId, ct).ConfigureAwait(false);
-            if (ImageTools.Probe(content) is null) return null;
-            return cache.Put(photoId, rw, rh, ImageTools.ResizeToJpeg(content, rw, rh));
+            if (ImageTools.Probe(content) is not { } actual) return null;
+            // Resize from the decoded, oriented size so the aspect ratio is never distorted; store under the (rw, rh) key.
+            var (tw, th) = ImageTools.CoverSize(actual.W, actual.H, screenW, screenH);
+            if (ImageTools.ResizeToJpeg(content, tw, th) is not { } jpeg) return null;
+            return cache.Put(photoId, rw, rh, jpeg);
         }
         catch (GraphUnavailableException)
         {

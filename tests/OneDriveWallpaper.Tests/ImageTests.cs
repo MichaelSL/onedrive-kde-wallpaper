@@ -126,18 +126,96 @@ public sealed class ImageTests : IDisposable
         Assert.Empty(Directory.GetFiles(_dir));
     }
 
-    [Fact]
-    public async Task Exif_rotated_original_is_resized_upright()
+    private static byte[] MakeQuadrants(int w, int h)
     {
-        var id = Seed(w: 3000, h: 4000); // index reports the oriented (portrait) size
-        _graph.Contents["item1"] = WithOrientation(MakeImage(400, 300), 6); // stored landscape, displayed portrait
+        using var bmp = new SKBitmap(w, h);
+        using (var c = new SKCanvas(bmp))
+        {
+            c.Clear(SKColors.Black);
+            using var p = new SKPaint();
+            void Fill(SKColor col, int x, int y) { p.Color = col; c.DrawRect(x, y, w / 2, h / 2, p); }
+            Fill(SKColors.Red, 0, 0);
+            Fill(SKColors.Lime, w / 2, 0);
+            Fill(SKColors.Blue, 0, h / 2);
+            Fill(SKColors.Yellow, w / 2, h / 2);
+        }
+        using var img = SKImage.FromBitmap(bmp);
+        return img.Encode(SKEncodedImageFormat.Jpeg, 95).ToArray();
+    }
+
+    private static string Name(SKColor c) =>
+        c.Red > 150 && c.Green > 150 && c.Blue < 100 ? "yellow"
+        : c.Red > 150 && c.Green < 100 && c.Blue < 100 ? "red"
+        : c.Green > 150 && c.Red < 100 && c.Blue < 100 ? "green"
+        : c.Blue > 150 && c.Red < 100 && c.Green < 100 ? "blue" : $"other({c})";
+
+    // Source quadrants (landscape): TL red, TR green, BL blue, BR yellow. Expected upright top-left / bottom-right.
+    [Theory]
+    [InlineData((byte)6, false, "blue", "green")]
+    [InlineData((byte)8, false, "green", "blue")]
+    [InlineData((byte)3, true, "yellow", "red")]
+    public async Task Exif_rotated_original_is_resized_upright(byte orientation, bool landscape, string topLeft, string bottomRight)
+    {
+        var id = Seed(w: 400, h: 200); // Graph may report the unoriented size
+        _graph.Contents["item1"] = WithOrientation(MakeQuadrants(400, 200), orientation);
         var fetcher = NewFetcher(out _);
 
         var r = await fetcher.EnsureAsync(id, 1920, 1080, CancellationToken.None);
 
         Assert.NotNull(r);
-        var (w, h) = ImageTools.Probe(File.ReadAllBytes(r.Path))!.Value;
-        Assert.True(h > w, $"expected portrait, got {w}x{h}");
+        using var bmp = SKBitmap.Decode(r.Path);
+        Assert.Equal(landscape, bmp.Width > bmp.Height);
+        Assert.Equal(2.0, landscape ? (double)bmp.Width / bmp.Height : (double)bmp.Height / bmp.Width, 0.05);
+        Assert.Equal(topLeft, Name(bmp.GetPixel(bmp.Width / 8, bmp.Height / 8)));
+        Assert.Equal(bottomRight, Name(bmp.GetPixel(bmp.Width * 7 / 8, bmp.Height * 7 / 8)));
+    }
+
+    [Fact]
+    public async Task Truncated_original_returns_null()
+    {
+        var id = Seed();
+        var full = MakeQuadrants(1200, 900);
+        _graph.Contents["item1"] = full[..(full.Length / 2)];
+        var fetcher = NewFetcher(out _);
+
+        Assert.Null(await fetcher.EnsureAsync(id, 1920, 1080, CancellationToken.None));
+        Assert.Empty(Directory.GetFiles(_dir));
+    }
+
+    [Fact]
+    public async Task Non_positive_screen_returns_null()
+    {
+        var id = Seed();
+        var fetcher = NewFetcher(out _);
+
+        Assert.Null(await fetcher.EnsureAsync(id, 0, 1080, CancellationToken.None));
+        Assert.Equal(0, _graph.ThumbnailCalls);
+    }
+
+    [Fact]
+    public void TryGet_without_db_row_is_a_miss()
+    {
+        var cache = NewCache();
+        File.WriteAllBytes(Path.Combine(_dir, "5_10x10.jpg"), new byte[10]);
+
+        Assert.Null(cache.TryGet(5, 10, 10));
+    }
+
+    [Fact]
+    public void Evict_removes_stale_temp_files_only()
+    {
+        var cache = NewCache();
+        var stale = Path.Combine(_dir, ".a.tmp");
+        var fresh = Path.Combine(_dir, ".b.tmp");
+        File.WriteAllBytes(stale, [1]);
+        File.WriteAllBytes(fresh, [1]);
+        File.SetLastWriteTimeUtc(stale, _time.GetUtcNow().UtcDateTime.AddHours(-2));
+        File.SetLastWriteTimeUtc(fresh, _time.GetUtcNow().UtcDateTime.AddMinutes(-5));
+
+        cache.Evict(new HashSet<long>());
+
+        Assert.False(File.Exists(stale));
+        Assert.True(File.Exists(fresh));
     }
 
     [Fact]
@@ -223,6 +301,7 @@ public sealed class ImageTests : IDisposable
         File.WriteAllBytes(orphan, new byte[5]);
         var temp = Path.Combine(_dir, ".8_1x1.jpg.abc.tmp");
         File.WriteAllBytes(temp, new byte[5]);
+        File.SetLastWriteTimeUtc(temp, _time.GetUtcNow().UtcDateTime);
 
         cache.Evict(new HashSet<long>());
 
