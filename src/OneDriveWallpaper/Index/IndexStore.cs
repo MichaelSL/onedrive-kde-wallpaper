@@ -439,6 +439,69 @@ public sealed class IndexStore : IDisposable
                 ("$a", since.UtcDateTime.ToString(Iso, CultureInfo.InvariantCulture)));
     }
 
+    /// <summary>Taken date of the photo from any of its items, live ones first (also works after deletion).</summary>
+    public DateOnly? GetTakenDate(long photoId)
+    {
+        lock (_lock)
+            return Scalar("SELECT taken_date FROM items WHERE photo_id = $p AND taken_date IS NOT NULL ORDER BY deleted, id LIMIT 1",
+                ("$p", photoId)) is string d
+                ? DateOnly.ParseExact(d, "yyyy-MM-dd", CultureInfo.InvariantCulture)
+                : null;
+    }
+
+    private const string SlotColumns = "id, interval_min, width, height, current_photo, current_on_this_day, shown_since, next_photo, last_seen";
+
+    public SlotRow? GetSlot(string id)
+    {
+        lock (_lock) return ReadSlots($"SELECT {SlotColumns} FROM slots WHERE id = $id", ("$id", id)).FirstOrDefault();
+    }
+
+    public IReadOnlyList<SlotRow> GetSlots()
+    {
+        lock (_lock) return ReadSlots($"SELECT {SlotColumns} FROM slots ORDER BY id");
+    }
+
+    public void SaveSlot(SlotRow row)
+    {
+        lock (_lock)
+            ExecCached("""
+                INSERT INTO slots(id, interval_min, width, height, current_photo, current_on_this_day, shown_since, next_photo, last_seen)
+                VALUES($id, $i, $w, $h, $c, $o, $s, $n, $l)
+                ON CONFLICT(id) DO UPDATE SET interval_min = $i, width = $w, height = $h, current_photo = $c,
+                    current_on_this_day = $o, shown_since = $s, next_photo = $n, last_seen = $l
+                """,
+                ("$id", row.Id), ("$i", row.IntervalMin), ("$w", row.Width), ("$h", row.Height), ("$c", row.CurrentPhoto),
+                ("$o", row.CurrentOnThisDay ? 1 : 0), ("$s", row.ShownSince is { } s ? Utc(s) : null), ("$n", row.NextPhoto),
+                ("$l", Utc(row.LastSeen)));
+    }
+
+    /// <summary>Deletes slots last seen strictly before <paramref name="seenBefore"/>; returns how many.</summary>
+    public int PruneSlots(DateTimeOffset seenBefore)
+    {
+        lock (_lock)
+        {
+            using var cmd = Cmd("DELETE FROM slots WHERE last_seen IS NULL OR last_seen < $b", [("$b", Utc(seenBefore))]);
+            return cmd.ExecuteNonQuery();
+        }
+    }
+
+    private static string Utc(DateTimeOffset t) => t.UtcDateTime.ToString(Iso, CultureInfo.InvariantCulture);
+
+    private static DateTimeOffset ParseUtc(string s) => DateTimeOffset.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+
+    private List<SlotRow> ReadSlots(string sql, params (string, object?)[] args)
+    {
+        var list = new List<SlotRow>();
+        using var cmd = Cmd(sql, args);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(new SlotRow(
+                r.GetString(0), r.IsDBNull(1) ? 0 : r.GetInt32(1), r.IsDBNull(2) ? 0 : r.GetInt32(2), r.IsDBNull(3) ? 0 : r.GetInt32(3),
+                r.IsDBNull(4) ? null : r.GetInt64(4), r.GetInt64(5) != 0, r.IsDBNull(6) ? null : ParseUtc(r.GetString(6)),
+                r.IsDBNull(7) ? null : r.GetInt64(7), r.IsDBNull(8) ? DateTimeOffset.MinValue : ParseUtc(r.GetString(8))));
+        return list;
+    }
+
     private HashSet<long> ReadIds(string sql, params (string, object?)[] args)
     {
         var set = new HashSet<long>();

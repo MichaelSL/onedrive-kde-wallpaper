@@ -22,3 +22,15 @@ public sealed record EligibleCandidate(
     int? Width,
     int? Height,
     bool HasCamera);
+
+/// <summary>A wallpaper slot (one screen's plugin instance). Times are instants; stored as UTC.</summary>
+public sealed record SlotRow(
+    string Id,
+    int IntervalMin,
+    int Width,
+    int Height,
+    long? CurrentPhoto,
+    bool CurrentOnThisDay,
+    DateTimeOffset? ShownSince,
+    long? NextPhoto,
+    DateTimeOffset LastSeen);

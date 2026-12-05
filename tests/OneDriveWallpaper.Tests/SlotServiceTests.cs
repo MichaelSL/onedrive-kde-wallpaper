@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using Microsoft.Extensions.Time.Testing;
+using OneDriveWallpaper.Config;
+using OneDriveWallpaper.Images;
+using OneDriveWallpaper.Index;
+using OneDriveWallpaper.Picking;
+using OneDriveWallpaper.Slots;
+using OneDriveWallpaper.Tests.Fakes;
+using SkiaSharp;
+using Xunit;
+
+namespace OneDriveWallpaper.Tests;
+
+public sealed class SlotServiceTests : IDisposable
+{
+    private const int W = 320, H = 240, Daily = 1440;
+    private static readonly TimeZoneInfo Berlin = TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin");
+    private static readonly byte[] Thumb = MakeImage(640, 480);
+
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "odw-slot-" + Guid.NewGuid().ToString("N"));
+    private readonly FakeGraphClient _graph = new();
+    // 12:00 in Berlin.
+    private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 12, 5, 11, 0, 0, TimeSpan.Zero));
+    private readonly AppConfig _config = new();
+    private readonly List<IndexStore> _stores = [];
+
+    public void Dispose()
+    {
+        foreach (var s in _stores) s.Dispose();
+        if (Directory.Exists(_root)) Directory.Delete(_root, true);
+    }
+
+    private string CacheDir => Path.Combine(_root, "cache");
+
+    private static byte[] MakeImage(int w, int h)
+    {
+        using var bmp = new SKBitmap(w, h);
+        bmp.Erase(SKColors.CornflowerBlue);
+        using var img = SKImage.FromBitmap(bmp);
+        return img.Encode(SKEncodedImageFormat.Jpeg, 80).ToArray();
+    }
+
+    private IndexStore NewStore(string? path = null)
+    {
+        var s = path is null ? IndexStore.OpenInMemory() : new IndexStore(path);
+        _stores.Add(s);
+        return s;
+    }
+
+    /// <summary>Adds n photos (photo id k = item "i{k}") with thumbnails available from the fake Graph.</summary>
+    private void Seed(IndexStore store, int n)
+    {
+        store.SetRoot("root");
+        store.UpsertFolder("root", "Pictures", null);
+        for (var k = 1; k <= n; k++)
+        {
+            store.UpsertItem(new DriveItemRecord($"i{k}", "root", $"p{k}.jpg", $"h{k}", "image/jpeg", 4000, 3000,
+                new DateOnly(2016, 3, 14), new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero), true, 1000));
+            _graph.Thumbnails[$"i{k}"] = Thumb;
+        }
+        store.RebuildPaths();
+    }
+
+    private sealed record Harness(IndexStore Store, ImageCache Cache, ImageFetcher Fetcher, SlotService Svc);
+
+    private Harness New(IndexStore store, long cap = 100_000_000, IRandomSource? rng = null)
+    {
+        var cache = new ImageCache(CacheDir, store, cap, _time);
+        var fetcher = new ImageFetcher(_graph, store, cache);
+        var svc = new SlotService(store, new Picker(store, rng ?? new FixedRandom()), fetcher, cache, () => _config, _time, Berlin);
+        return new Harness(store, cache, fetcher, svc);
+    }
+
+    private static Task<SlotView> Current(Harness h, string slot, int interval = Daily) =>
+        h.Svc.GetCurrentAsync(slot, W, H, interval, CancellationToken.None);
+
+    [Fact]
+    public async Task Empty_index_returns_indexing_or_no_photos_without_throwing()
+    {
+        var h = New(NewStore());
+        var indexing = true;
+        h.Svc.IsIndexing = () => indexing;
+
+        Assert.Equal(new SlotView(null, null, null, false, null, "indexing"), await Current(h, "a"));
+        indexing = false;
+        Assert.Equal(new SlotView(null, null, null, false, null, "no_photos"), await Current(h, "a"));
+
+        Assert.Equal("no_photos", (await h.Svc.NextAsync("a", CancellationToken.None)).State);
+        await h.Svc.NextAllAsync(CancellationToken.None);
+        await h.Svc.ExcludeAsync(42, CancellationToken.None);
+        await h.Svc.PendingPrefetch;
+        Assert.Null(h.Store.GetSlot("a")!.CurrentPhoto);
+    }
+
+    [Fact]
+    public async Task Current_view_has_rendition_url_date_and_caption()
+    {
+        var store = NewStore();
+        Seed(store, 1);
+        var h = New(store);
+
+        var v = await Current(h, "a");
+
+        Assert.Equal(new SlotView(1, "/image/1?w=320&h=240", "2016-03-14", false, "14 March 2016", "ok"), v);
+    }
+
+    [Theory]
+    [InlineData(2)] // the shuffle bag resets every day, so only the busy set keeps the slots apart
+    [InlineData(4)]
+    public async Task Two_slots_never_show_same_photo(int photos)
+    {
+        var store = NewStore();
+        Seed(store, photos);
+        var h = New(store, rng: new FixedRandom(0.99, 0, 1, 2, 0, 3, 1, 0, 2, 1, 0, 3, 0, 2, 1));
+
+        for (var day = 0; day < 8; day++)
+        {
+            // Alternate which screen polls first after midnight.
+            var (first, second) = day % 3 == 1 ? ("b", "a") : ("a", "b");
+            var x = await Current(h, first);
+            var y = await Current(h, second);
+            var (a, b) = first == "a" ? (x, y) : (y, x);
+            Assert.NotNull(a.PhotoId);
+            Assert.NotNull(b.PhotoId);
+            Assert.NotEqual(a.PhotoId, b.PhotoId);
+            if (day % 2 == 0) await h.Svc.PendingPrefetch;
+            _time.Advance(TimeSpan.FromDays(1));
+        }
+        await h.Svc.PendingPrefetch;
+        var slots = store.GetSlots();
+        Assert.NotEqual(slots[0].CurrentPhoto, slots[1].CurrentPhoto);
+    }
+
+    [Fact]
+    public async Task Concurrent_polls_rotate_each_slot_once()
+    {
+        var store = NewStore();
+        Seed(store, 6);
+        var h = New(store);
+
+        var views = await Task.WhenAll(Enumerable.Range(0, 20).Select(i => Task.Run(() => Current(h, i % 2 == 0 ? "a" : "b"))));
+        await h.Svc.PendingPrefetch;
+
+        Assert.Single(views.Where(v => v.PhotoId == store.GetSlot("a")!.CurrentPhoto).Select(v => v.PhotoId).Distinct());
+        Assert.Equal(10, views.Count(v => v.PhotoId == store.GetSlot("a")!.CurrentPhoto));
+        Assert.Equal(10, views.Count(v => v.PhotoId == store.GetSlot("b")!.CurrentPhoto));
+        Assert.NotEqual(store.GetSlot("a")!.CurrentPhoto, store.GetSlot("b")!.CurrentPhoto);
+        Assert.Equal(2, store.GetShownSince(DateTimeOffset.MinValue).Count);
+    }
+
+    [Fact]
+    public async Task Current_persists_across_service_restart()
+    {
+        Directory.CreateDirectory(_root);
+        var db = Path.Combine(_root, "index.db");
+        var store1 = NewStore(db);
+        Seed(store1, 5);
+        var h1 = New(store1);
+        var first = await Current(h1, "a");
+        await h1.Svc.PendingPrefetch;
+        var shownSince = store1.GetSlot("a")!.ShownSince;
+        store1.Dispose();
+        _stores.Remove(store1);
+
+        _time.Advance(TimeSpan.FromHours(6)); // 18:00, same local day
+        var h2 = New(NewStore(db), rng: new FixedRandom(0.99, 3, 3, 3));
+        var again = await Current(h2, "a");
+
+        Assert.Equal(first.PhotoId, again.PhotoId);
+        Assert.Equal(first.ImageUrl, again.ImageUrl);
+        Assert.Equal(shownSince, h2.Store.GetSlot("a")!.ShownSince);
+        Assert.Single(h2.Store.GetShownSince(DateTimeOffset.MinValue));
+    }
+
+    [Fact]
+    public async Task Exclude_rotates_slots_showing_it()
+    {
+        var store = NewStore();
+        Seed(store, 5);
+        var h = New(store);
+        var a = await Current(h, "a");
+        var b = await Current(h, "b");
+        await h.Svc.PendingPrefetch;
+
+        await h.Svc.ExcludeAsync(a.PhotoId!.Value, CancellationToken.None);
+
+        var a2 = await Current(h, "a");
+        Assert.NotNull(a2.PhotoId);
+        Assert.NotEqual(a.PhotoId, a2.PhotoId);
+        Assert.NotEqual(b.PhotoId, a2.PhotoId);
+        Assert.Equal(b.PhotoId, (await Current(h, "b")).PhotoId);
+        Assert.DoesNotContain(store.GetCandidates(), c => c.PhotoId == a.PhotoId);
+
+        await h.Svc.PendingPrefetch;
+        Assert.Equal(1, h.Svc.ResetExclusions());
+    }
+
+    [Fact]
+    public async Task Deleted_current_photo_rotates_on_next_poll()
+    {
+        var store = NewStore();
+        Seed(store, 4);
+        var h = New(store);
+        var first = (await Current(h, "a")).PhotoId!.Value;
+        await h.Svc.PendingPrefetch;
+
+        store.MarkDeleted(store.GetItemIdForPhoto(first)!);
+        store.RebuildPaths();
+
+        // Same local day, not due: the poll still rotates because the current photo is gone.
+        _time.Advance(TimeSpan.FromMinutes(1));
+        var next = await Current(h, "a");
+        Assert.NotNull(next.PhotoId);
+        Assert.NotEqual(first, next.PhotoId);
+
+        for (var day = 0; day < 6; day++)
+        {
+            await h.Svc.PendingPrefetch;
+            _time.Advance(TimeSpan.FromDays(1));
+            Assert.NotEqual(first, (await Current(h, "a")).PhotoId);
+            Assert.NotEqual(first, store.GetSlot("a")!.NextPhoto);
+        }
+    }
+
+    [Fact]
+    public async Task Moved_to_excluded_path_rotates_on_next_poll()
+    {
+        var store = NewStore();
+        Seed(store, 3);
+        var h = New(store);
+        var first = (await Current(h, "a")).PhotoId!.Value;
+        await h.Svc.PendingPrefetch;
+
+        store.UpsertFolder("shots", "Screenshots", "root");
+        var itemId = store.GetItemIdForPhoto(first)!;
+        store.UpsertItem(new DriveItemRecord(itemId, "shots", $"p{first}.jpg", $"h{first}", "image/jpeg", 4000, 3000,
+            new DateOnly(2016, 3, 14), new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero), true, 1000));
+        store.RebuildPaths();
+
+        Assert.NotEqual(first, (await Current(h, "a")).PhotoId);
+    }
+
+    [Fact]
+    public async Task Cached_image_still_served_after_delete_until_rotation()
+    {
+        var store = NewStore();
+        Seed(store, 6);
+        var h = New(store, cap: 1); // everything unpinned is evicted on every rotation
+        var p = (await Current(h, "a")).PhotoId!.Value;
+        await h.Svc.PendingPrefetch;
+        await Current(h, "b");
+        await h.Svc.PendingPrefetch;
+
+        store.MarkDeleted(store.GetItemIdForPhoto(p)!);
+        store.RebuildPaths();
+
+        // Another slot rotating triggers eviction; the deleted photo is still slot a's current, so it stays pinned.
+        await h.Svc.NextAsync("b", CancellationToken.None);
+        await h.Svc.PendingPrefetch;
+        Assert.NotNull(h.Cache.TryGetAny(p));
+        Assert.Equal(p, store.GetSlot("a")!.CurrentPhoto);
+
+        // Slot a's next poll rotates away; the rendition is then no longer pinned and is evicted.
+        var a = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        Assert.NotEqual(p, a.PhotoId);
+        Assert.Null(h.Cache.TryGetAny(p));
+        Assert.NotNull(h.Cache.TryGetAny(a.PhotoId!.Value));
+    }
+
+    [Fact]
+    public async Task Offline_falls_back_to_cached_photo()
+    {
+        var store = NewStore();
+        Seed(store, 3);
+        var h = New(store);
+        // Photo 2 is cached at a different (640x480) size than the slot's screen.
+        Assert.NotNull(await h.Fetcher.EnsureAsync(2, 640, 480, CancellationToken.None));
+        _graph.Offline = true;
+
+        var v = await Current(h, "a");
+
+        Assert.Equal(2, v.PhotoId);
+        Assert.Equal("/image/2?w=640&h=480", v.ImageUrl);
+        Assert.Equal("offline", v.State);
+        Assert.Equal("14 March 2016", v.Caption);
+        await h.Svc.PendingPrefetch;
+    }
+
+    [Fact]
+    public async Task Offline_with_nothing_cached_keeps_current_and_retries()
+    {
+        var store = NewStore();
+        Seed(store, 3);
+        var h = New(store);
+        var first = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        var since = store.GetSlot("a")!.ShownSince;
+        store.SaveSlot(store.GetSlot("a")! with { NextPhoto = null });
+        foreach (var r in h.Cache.All().Where(r => r.PhotoId != first.PhotoId)) File.Delete(r.Path); // only the current is cached
+        _graph.Offline = true;
+        _time.Advance(TimeSpan.FromDays(1));
+
+        var kept = await Current(h, "a");
+
+        Assert.Equal(first.PhotoId, kept.PhotoId);
+        Assert.Equal(first.ImageUrl, kept.ImageUrl);
+        Assert.Equal(since, store.GetSlot("a")!.ShownSince);
+
+        _graph.Offline = false;
+        var rotated = await Current(h, "a");
+        Assert.NotEqual(first.PhotoId, rotated.PhotoId);
+        Assert.Equal("ok", rotated.State);
+        await h.Svc.PendingPrefetch;
+    }
+
+    [Fact]
+    public async Task Stale_slots_pruned_after_7_days()
+    {
+        var store = NewStore();
+        Seed(store, 3);
+        var h = New(store);
+        await Current(h, "a");
+        await Current(h, "b");
+        await h.Svc.PendingPrefetch;
+
+        _time.Advance(TimeSpan.FromDays(3));
+        await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        Assert.Equal(["a", "b"], store.GetSlots().Select(s => s.Id));
+
+        _time.Advance(TimeSpan.FromDays(5)); // b last seen 8 days ago, a 5 days ago
+        await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        Assert.Equal(["a"], store.GetSlots().Select(s => s.Id));
+    }
+
+    [Fact]
+    public async Task Prefetched_next_is_used_on_rotation()
+    {
+        var store = NewStore();
+        Seed(store, 4);
+        // Picks: first rotation -> index 0, prefetch -> index 0, second rotation's own pick -> index 2 (not the prefetched one).
+        var h = New(store, rng: new FixedRandom(0.99, 0, 0, 2));
+        var first = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        var next = store.GetSlot("a")!.NextPhoto;
+        Assert.NotNull(next);
+        Assert.NotEqual(first.PhotoId, next);
+        var thumbCalls = _graph.ThumbnailCalls;
+
+        _time.Advance(TimeSpan.FromDays(1));
+        var second = await Current(h, "a");
+
+        Assert.Equal(next, second.PhotoId);
+        Assert.Equal(thumbCalls, _graph.ThumbnailCalls); // served from the prefetched rendition
+        await h.Svc.PendingPrefetch;
+        Assert.NotEqual(second.PhotoId, store.GetSlot("a")!.NextPhoto);
+    }
+
+    [Fact]
+    public async Task Next_rotates_immediately_and_next_all_rotates_every_slot()
+    {
+        var store = NewStore();
+        Seed(store, 6);
+        var h = New(store);
+        var a = await Current(h, "a");
+        var b = await Current(h, "b");
+
+        var a2 = await h.Svc.NextAsync("a", CancellationToken.None);
+        Assert.NotEqual(a.PhotoId, a2.PhotoId);
+        Assert.Equal("ok", a2.State);
+
+        await h.Svc.NextAllAsync(CancellationToken.None);
+        Assert.NotEqual(a2.PhotoId, store.GetSlot("a")!.CurrentPhoto);
+        Assert.NotEqual(b.PhotoId, store.GetSlot("b")!.CurrentPhoto);
+        await h.Svc.PendingPrefetch;
+    }
+}
