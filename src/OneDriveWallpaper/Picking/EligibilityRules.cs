@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using OneDriveWallpaper.Config;
 using OneDriveWallpaper.Index;
@@ -11,7 +12,9 @@ public sealed record EligibilityRules(
     int MinLongEdgePx,
     OrientationFilter Orientation)
 {
-    private Regex[]? _patterns;
+    // Keyed by the pattern list instance, so `with` (which replaces the list) never reuses stale regexes
+    // and record equality is unaffected by evaluation.
+    private static readonly ConditionalWeakTable<IReadOnlyList<string>, Regex[]> Compiled = new();
 
     public static EligibilityRules From(AppConfig c) =>
         new(c.RequireCameraInfo, c.ExcludedPathPatterns ?? [], c.MinLongEdgePx, c.Orientation);
@@ -33,7 +36,9 @@ public sealed record EligibilityRules(
         return true;
     }
 
-    private Regex[] Patterns() => _patterns ??= (ExcludedPathPatterns ?? [])
+    private Regex[] Patterns() => ExcludedPathPatterns is null ? [] : Compiled.GetValue(ExcludedPathPatterns, Compile);
+
+    private static Regex[] Compile(IReadOnlyList<string> globs) => globs
         .Where(g => !string.IsNullOrWhiteSpace(g))
         .Select(g => new Regex(
             "^" + Regex.Escape(g).Replace("\\*", ".*").Replace("\\?", ".") + "$",

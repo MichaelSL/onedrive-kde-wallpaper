@@ -137,4 +137,41 @@ public sealed class PickerTests
         Assert.Equal(new HashSet<long> { 2 }, s.GetShownSince(StartOfToday));
         Assert.Equal(new HashSet<long> { 1, 2 }, s.GetShownSince(StartOfToday.AddHours(-2)));
     }
+
+    [Fact]
+    public void On_this_day_iso_week_across_year_boundary()
+    {
+        // 2027-01-04 is in ISO week 1 of 2027; 2019-12-30 is in ISO week 1 of 2020.
+        using var s = NewStore(new DateOnly(2019, 6, 1), new DateOnly(2019, 12, 30));
+        var r = new Picker(s, new FixedRandom(0.0)).Pick(Rules, 1.0, new DateOnly(2027, 1, 4), Now, StartOfToday, NoBusy);
+        Assert.Equal(new PickResult(2, true), r);
+    }
+
+    [Fact]
+    public void On_this_day_on_leap_day_matches_only_feb29()
+    {
+        using var s = NewStore(new DateOnly(2016, 2, 28), new DateOnly(2016, 2, 29));
+        var r = new Picker(s, new FixedRandom(0.0)).Pick(Rules, 1.0, new DateOnly(2028, 2, 29), Now, StartOfToday, NoBusy);
+        Assert.Equal(new PickResult(2, true), r);
+    }
+
+    [Fact]
+    public void Non_leap_feb28_pool_includes_both_feb28_and_feb29()
+    {
+        using var s = NewStore(new DateOnly(2016, 2, 28), new DateOnly(2016, 2, 29));
+        var feb28 = new DateOnly(2027, 2, 28);
+        Assert.Equal(new PickResult(1, true), new Picker(s, new FixedRandom(0.0, 0)).Pick(Rules, 1.0, feb28, Now, StartOfToday, NoBusy));
+        Assert.Equal(new PickResult(2, true), new Picker(s, new FixedRandom(0.0, 1)).Pick(Rules, 1.0, feb28, Now, StartOfToday, NoBusy));
+    }
+
+    [Fact]
+    public void Refill_after_epoch_increment_excludes_photos_shown_today()
+    {
+        using var s = Plain(10);
+        for (var id = 1; id <= 10; id++)
+            s.RecordShown(id, "slot", id == 1 ? Now.AddHours(-1) : Now.AddDays(-1));
+        var r = new Picker(s, new FixedRandom()).Pick(Rules, 0, Today, Now, StartOfToday, NoBusy);
+        Assert.Equal(1, s.GetEpoch());
+        Assert.Equal(new PickResult(2, false), r);
+    }
 }

@@ -77,4 +77,35 @@ public sealed class EligibilityTests
         Assert.False(R(o: OrientationFilter.Portrait).IsEligible(land));
         Assert.True(R(o: OrientationFilter.Portrait).IsEligible(sq));
     }
+
+    [Fact]
+    public void With_new_patterns_uses_new_patterns()
+    {
+        var a = R(patterns: ["*/Screenshots/*"]);
+        var p = C("2020/Screenshots/x.png");
+        Assert.False(a.IsEligible(p));
+        var b = a with { ExcludedPathPatterns = ["*/Other/*"] };
+        Assert.True(b.IsEligible(p));
+        Assert.False(b.IsEligible(C("2020/Other/x.png")));
+    }
+
+    [Fact]
+    public void Equality_independent_of_evaluation()
+    {
+        string[] pats = ["*/Screenshots/*"];
+        var a = R(patterns: pats);
+        var b = R(patterns: pats);
+        a.IsEligible(C());
+        Assert.Equal(a, b);
+        Assert.Equal(a.GetHashCode(), b.GetHashCode());
+    }
+
+    [Fact]
+    public void Regex_metacharacters_in_patterns_are_literal()
+    {
+        var r = R(patterns: ["*/a(b)+[c].jpg"]);
+        Assert.False(r.IsEligible(C("x/a(b)+[c].jpg")));
+        Assert.True(r.IsEligible(C("x/abc.jpg")));
+        Assert.True(r.IsEligible(C("x/abbc.jpg")));
+    }
 }
