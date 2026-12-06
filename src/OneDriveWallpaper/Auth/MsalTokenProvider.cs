@@ -22,17 +22,17 @@ public sealed class MsalTokenProvider : ITokenProvider
     private readonly TimeProvider _time;
     private readonly ILogger _log;
     private readonly string _dataDir;
-    private readonly Func<string, Task<MsalCacheHelper>> _cacheFactory;
+    private readonly Func<string, Task<ICacheBinding>> _cacheFactory;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private volatile AuthState _state;
-    private MsalCacheHelper? _helper;
+    private ICacheBinding? _binding;
     private bool _cacheRegistered;
     private DateTimeOffset _lastVerifyAttempt;
 
     private MsalTokenProvider(
         IPublicClientApplication? app, TimeProvider time, ILogger log, string dataDir,
-        Func<string, Task<MsalCacheHelper>> cacheFactory)
+        Func<string, Task<ICacheBinding>> cacheFactory)
     {
         _app = app;
         _time = time;
@@ -52,7 +52,7 @@ public sealed class MsalTokenProvider : ITokenProvider
 
     internal static async Task<MsalTokenProvider> CreateAsync(
         string? clientId, TimeProvider time, ILogger log, string dataDir,
-        Func<string, Task<MsalCacheHelper>> cacheFactory)
+        Func<string, Task<ICacheBinding>> cacheFactory)
     {
         if (string.IsNullOrWhiteSpace(clientId))
         {
@@ -84,7 +84,17 @@ public sealed class MsalTokenProvider : ITokenProvider
                 return null;
             }
 
-            var accounts = (await _app.GetAccountsAsync()).ToList();
+            List<IAccount> accounts;
+            try
+            {
+                accounts = (await _app.GetAccountsAsync()).ToList();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                MarkKeyringLocked(ex);
+                return null;
+            }
+
             if (accounts.Count == 0)
             {
                 _state = AuthState.NotSignedIn;
@@ -101,6 +111,11 @@ public sealed class MsalTokenProvider : ITokenProvider
             {
                 _log.LogInformation(ex, "Interactive sign-in required");
                 _state = AuthState.NotSignedIn;
+                return null;
+            }
+            catch (Exception ex) when (ex is MsalCachePersistenceException or IOException)
+            {
+                MarkKeyringLocked(ex);
                 return null;
             }
             catch (Exception ex) when (ex is MsalException or HttpRequestException)
@@ -125,7 +140,7 @@ public sealed class MsalTokenProvider : ITokenProvider
         await _gate.WaitAsync(ct);
         try
         {
-            await EnsureCacheLockedAsync(force: false);
+            await EnsureCacheLockedAsync(force: true);
             if (_state is AuthState.KeyringLocked)
             {
                 throw new InvalidOperationException(
@@ -154,12 +169,20 @@ public sealed class MsalTokenProvider : ITokenProvider
             await EnsureCacheLockedAsync(force: false);
             if (_state is AuthState.KeyringLocked)
             {
-                return;
+                throw new InvalidOperationException("Keyring locked - unlock it and retry.");
             }
 
-            foreach (var account in await _app.GetAccountsAsync())
+            try
             {
-                await _app.RemoveAsync(account);
+                foreach (var account in await _app.GetAccountsAsync())
+                {
+                    await _app.RemoveAsync(account);
+                }
+            }
+            catch (Exception ex) when (ex is MsalCachePersistenceException or IOException)
+            {
+                MarkKeyringLocked(ex);
+                throw new InvalidOperationException("Keyring locked - unlock it and retry.", ex);
             }
 
             _state = AuthState.NotSignedIn;
@@ -183,10 +206,11 @@ public sealed class MsalTokenProvider : ITokenProvider
         }
     }
 
-    // Caller holds _gate. Verifies keyring persistence (throttled) and registers the cache once.
+    // Caller holds _gate. Verifies keyring persistence (throttled), registers the cache once,
+    // and evaluates accounts. Never throws except for cancellation.
     private async Task EnsureCacheLockedAsync(bool force)
     {
-        if (_cacheRegistered || _app is null)
+        if (_app is null || (_cacheRegistered && _state is not AuthState.KeyringLocked))
         {
             return;
         }
@@ -200,25 +224,34 @@ public sealed class MsalTokenProvider : ITokenProvider
         _lastVerifyAttempt = now;
         try
         {
-            _helper ??= await _cacheFactory(_dataDir);
-            _helper.VerifyPersistence();
-            _helper.RegisterCache(_app.UserTokenCache);
-            _cacheRegistered = true;
+            _binding ??= await _cacheFactory(_dataDir);
+            _binding.VerifyPersistence();
+            if (!_cacheRegistered)
+            {
+                _binding.RegisterCache(_app.UserTokenCache);
+                _cacheRegistered = true;
+            }
+
+            var accounts = await _app.GetAccountsAsync();
+            _state = accounts.Any() ? AuthState.SignedIn : AuthState.NotSignedIn;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _log.LogWarning(ex, "Secret Service keyring unavailable; token cache disabled");
-            _state = AuthState.KeyringLocked;
-            return;
+            MarkKeyringLocked(ex);
         }
-
-        var accounts = await _app.GetAccountsAsync();
-        _state = accounts.Any() ? AuthState.SignedIn : AuthState.NotSignedIn;
     }
 
-    private static Task<MsalCacheHelper> CreateKeyringCacheAsync(string dataDir)
+    private void MarkKeyringLocked(Exception ex)
     {
-        Directory.CreateDirectory(dataDir);
+        _log.LogWarning(ex, "Secret Service keyring unavailable; token cache disabled");
+        _state = AuthState.KeyringLocked;
+    }
+
+    private static async Task<ICacheBinding> CreateKeyringCacheAsync(string dataDir)
+    {
+        Directory.CreateDirectory(
+            dataDir,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var props = new StorageCreationPropertiesBuilder("msal.cache", dataDir)
             .WithLinuxKeyring(
                 schemaName: "io.github.michaelsl.onedrive-wallpaper",
@@ -227,6 +260,21 @@ public sealed class MsalTokenProvider : ITokenProvider
                 attribute1: new KeyValuePair<string, string>("Version", "1"),
                 attribute2: new KeyValuePair<string, string>("Product", "onedrive-wallpaper"))
             .Build();
-        return MsalCacheHelper.CreateAsync(props);
+        return new HelperBinding(await MsalCacheHelper.CreateAsync(props));
     }
+
+    private sealed class HelperBinding(MsalCacheHelper helper) : ICacheBinding
+    {
+        public void VerifyPersistence() => helper.VerifyPersistence();
+
+        public void RegisterCache(ITokenCache cache) => helper.RegisterCache(cache);
+    }
+}
+
+/// <summary>Seam over <see cref="MsalCacheHelper"/> so keyring failures can be simulated offline.</summary>
+internal interface ICacheBinding
+{
+    void VerifyPersistence();
+
+    void RegisterCache(ITokenCache cache);
 }

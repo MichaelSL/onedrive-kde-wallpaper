@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
+using Microsoft.Identity.Client;
 using Microsoft.Identity.Client.Extensions.Msal;
 using OneDriveWallpaper.Auth;
 using Xunit;
@@ -28,7 +29,7 @@ public class AuthTests
     {
         var time = new FakeTimeProvider();
         var calls = 0;
-        Task<MsalCacheHelper> Factory(string _)
+        Task<ICacheBinding> Factory(string _)
         {
             calls++;
             throw new MsalCachePersistenceException("no keyring", new InvalidOperationException());
@@ -50,5 +51,28 @@ public class AuthTests
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => provider.LoginWithDeviceCodeAsync(_ => Task.CompletedTask, CancellationToken.None));
+    }
+
+    private sealed class ThrowingBinding : ICacheBinding
+    {
+        public void VerifyPersistence()
+        {
+        }
+
+        public void RegisterCache(ITokenCache cache) =>
+            cache.SetBeforeAccess(_ => throw new MsalCachePersistenceException("locked", new IOException()));
+    }
+
+    [Fact]
+    public async Task Cache_access_failure_maps_to_KeyringLocked_without_throwing()
+    {
+        var provider = await MsalTokenProvider.CreateAsync(
+            "client-id", new FakeTimeProvider(), NullLogger.Instance, Path.GetTempPath(),
+            _ => Task.FromResult<ICacheBinding>(new ThrowingBinding()));
+
+        Assert.Equal(AuthState.KeyringLocked, provider.State);
+        Assert.Null(await provider.GetAccessTokenAsync(CancellationToken.None));
+        Assert.Equal(AuthState.KeyringLocked, provider.State);
+        await Assert.ThrowsAsync<InvalidOperationException>(provider.LogoutAsync);
     }
 }
