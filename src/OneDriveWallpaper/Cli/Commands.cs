@@ -371,32 +371,26 @@ public static class Commands
             store.Save(config with { RootPath = chosen });
             await env.Out.WriteLineAsync($"Signed in. Photo folder: {chosen}");
 
-            // The service reloads config.json by itself; a new folder only needs a fresh index.
-            if (chosen != config.RootPath)
-            {
-                await RequestReindexAsync(env, config.Port, ct);
-            }
-
-            await env.Out.WriteLineAsync("The running service applies changes automatically.");
+            // The service reloads config.json by itself (and resyncs a new root); only say whether it is running.
+            await env.Out.WriteLineAsync(await IsServiceRunningAsync(env, config.Port, ct)
+                ? "The running service applies changes automatically."
+                : $"Start the service with: systemctl --user start {ServiceName}");
             return ExitCodes.Ok;
         });
         return command;
     }
 
-    private static async Task RequestReindexAsync(CliEnv env, int port, CancellationToken ct)
+    private static async Task<bool> IsServiceRunningAsync(CliEnv env, int port, CancellationToken ct)
     {
         try
         {
-            await env.Api(port).ReindexAsync(ct);
-            await env.Out.WriteLineAsync("Indexing the new folder.");
+            await env.Api(port).GetStatusAsync(ct);
+            return true;
         }
-        catch (Exception ex) when (ex is ServiceNotRunningException || (ex is TaskCanceledException && !ct.IsCancellationRequested))
+        catch (Exception ex) when (ex is ServiceNotRunningException or ServiceApiException or System.Text.Json.JsonException
+                                   || (ex is TaskCanceledException && !ct.IsCancellationRequested))
         {
-            await env.Out.WriteLineAsync($"Service not running. Start it with: systemctl --user start {ServiceName}");
-        }
-        catch (ServiceApiException ex)
-        {
-            await env.Err.WriteLineAsync($"Could not start reindexing: {ex.Message}");
+            return false;
         }
     }
 

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using OneDriveWallpaper.Auth;
 using OneDriveWallpaper.Config;
 
 namespace OneDriveWallpaper.Api;
 
 /// <summary>
 /// The config changes that reading <see cref="IOptionsMonitor{TOptions}.CurrentValue"/> alone does not cover: wakes the
-/// indexer when the root folder or poll interval changes, and flags a port change (the listener cannot be rebound).
+/// indexer when the root folder or poll interval changes or a new client id's token provider is ready, and flags a
+/// port change (the listener cannot be rebound).
 /// </summary>
 public sealed class ConfigReactions : IDisposable
 {
@@ -15,13 +17,18 @@ public sealed class ConfigReactions : IDisposable
     private readonly int _boundPort;
     private readonly ILogger _log;
     private readonly IDisposable? _subscription;
+    private readonly ReloadingTokenProvider? _tokens;
     private readonly object _lock = new();
     private AppConfig _last;
     private volatile bool _restartRequired;
 
-    public ConfigReactions(IOptionsMonitor<AppConfig> config, IndexerWorker worker, int boundPort, ILogger<ConfigReactions> log)
+    public ConfigReactions(
+        IOptionsMonitor<AppConfig> config, ITokenProvider tokens, IndexerWorker worker, int boundPort, ILogger<ConfigReactions> log)
     {
         _worker = worker;
+        // The rebuild finishes after the config change; without this the worker would notice only at its 60 s recheck.
+        _tokens = tokens as ReloadingTokenProvider;
+        if (_tokens is not null) _tokens.Changed += worker.Wake;
         _boundPort = boundPort;
         _log = log;
         _last = config.CurrentValue;
@@ -51,5 +58,9 @@ public sealed class ConfigReactions : IDisposable
         if (previous.RootPath != next.RootPath || previous.DeltaPollMinutes != next.DeltaPollMinutes) _worker.Wake();
     }
 
-    public void Dispose() => _subscription?.Dispose();
+    public void Dispose()
+    {
+        _subscription?.Dispose();
+        if (_tokens is not null) _tokens.Changed -= _worker.Wake;
+    }
 }

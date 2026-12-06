@@ -13,29 +13,48 @@ public sealed class ReloadingTokenProvider : ITokenProvider, IDisposable
 {
     private readonly Func<string?, Task<ITokenProvider>> _create;
     private readonly ILogger _log;
-    private readonly IDisposable? _subscription;
     private readonly object _lock = new();
-    private volatile ITokenProvider _current;
+    private IDisposable? _subscription;
+    private volatile ITokenProvider _current = null!;
     private string? _clientId;
-    private Task _pending = Task.CompletedTask;
+    private Task _pending;
 
-    private ReloadingTokenProvider(
-        IOptionsMonitor<AppConfig> config, Func<string?, Task<ITokenProvider>> create, ITokenProvider initial,
-        string? clientId, ILogger log)
+    private ReloadingTokenProvider(Func<string?, Task<ITokenProvider>> create, Task startup, ILogger log)
     {
         _create = create;
         _log = log;
-        _current = initial;
-        _clientId = clientId;
-        _subscription = config.OnChange(c => Enqueue(Normalize(c.ClientId)));
+        _pending = startup;
     }
+
+    /// <summary>Raised after a rebuild for a new client id completes (e.g. so the indexer re-checks auth now).</summary>
+    public event Action? Changed;
 
     public static async Task<ReloadingTokenProvider> CreateAsync(
         IOptionsMonitor<AppConfig> config, Func<string?, Task<ITokenProvider>> create, ILogger log)
     {
-        var clientId = Normalize(config.CurrentValue.ClientId);
-        var initial = await create(clientId).ConfigureAwait(false);
-        return new ReloadingTokenProvider(config, create, initial, clientId, log);
+        // Subscribe before building the first provider so an edit made meanwhile is not lost; rebuilds queue behind it.
+        var startup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new ReloadingTokenProvider(create, startup.Task, log);
+        provider._subscription = config.OnChange(c => provider.Enqueue(Normalize(c.ClientId)));
+        try
+        {
+            var clientId = Normalize(config.CurrentValue.ClientId);
+            provider._current = await create(clientId).ConfigureAwait(false);
+            provider._clientId = clientId;
+        }
+        catch
+        {
+            provider._subscription?.Dispose();
+            throw;
+        }
+        finally
+        {
+            startup.SetResult();
+        }
+
+        // Covers a change whose notification raced the subscription.
+        provider.Enqueue(Normalize(config.CurrentValue.ClientId));
+        return provider;
     }
 
     public AuthState State => _current.State;
@@ -74,6 +93,16 @@ public sealed class ReloadingTokenProvider : ITokenProvider, IDisposable
         catch (Exception ex)
         {
             _log.LogError(ex, "Could not apply the new client ID; keeping the previous one.");
+            return;
+        }
+
+        try
+        {
+            Changed?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "A token provider change handler failed.");
         }
     }
 

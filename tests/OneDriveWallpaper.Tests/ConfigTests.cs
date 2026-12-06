@@ -62,6 +62,18 @@ public sealed class ConfigTests : IDisposable
     }
 
     [Fact]
+    public void Load_json_null_is_invalid()
+    {
+        Directory.CreateDirectory(_root);
+        var path = Path.Combine(_root, "config.json");
+        File.WriteAllText(path, "null");
+
+        var ex = Assert.Throws<InvalidOperationException>(() => new ConfigStore(path).Load());
+        Assert.StartsWith("Invalid JSON in config file", ex.Message);
+        Assert.Contains(path, ex.Message);
+    }
+
+    [Fact]
     public void Save_then_load_roundtrips()
     {
         var store = new ConfigStore(Path.Combine(_root, "sub", "config.json"));

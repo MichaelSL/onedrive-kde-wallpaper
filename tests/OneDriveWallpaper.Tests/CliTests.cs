@@ -265,41 +265,40 @@ public sealed class CliTests
     }
 
     [Fact]
-    public async Task Login_with_new_folder_saves_it_and_asks_running_service_to_reindex()
+    public async Task Login_saves_folder_and_leaves_reload_to_the_running_service()
     {
         var flow = new FakeFlow();
         var config = TempConfig();
-        var service = new StubHttpHandler().Enqueue(_ => new HttpResponseMessage(HttpStatusCode.Accepted));
+        var service = new StubHttpHandler().EnqueueJson(OneSlot);
         var (env, o, _) = MakeLoginEnv(flow, "client-id\nPictures/Camera Roll\n", config, service);
 
         Assert.Equal(0, await Run(env, "login"));
         var saved = new ConfigStore(config).Load();
         Assert.Equal("Pictures/Camera Roll", saved.RootPath);
         Assert.Equal("client-id", saved.ClientId);
-        var request = Assert.Single(service.Requests);
-        Assert.Equal(HttpMethod.Post, request.Method);
-        Assert.Equal("/reindex", request.Uri.AbsolutePath);
+        // Only a reachability check; no reindex (the service reloads the config and resyncs a new root itself).
+        Assert.All(service.Requests, r => Assert.Equal(HttpMethod.Get, r.Method));
         Assert.Contains("applies changes automatically", o.ToString());
         Assert.DoesNotContain("restart", o.ToString());
     }
 
     [Fact]
-    public async Task Login_with_unchanged_folder_does_not_reindex()
+    public async Task Login_with_unchanged_folder_keeps_config_and_posts_nothing()
     {
         var flow = new FakeFlow();
         var config = TempConfig();
         new ConfigStore(config).Save(new AppConfig { ClientId = "client-id", RootPath = "Pictures" });
-        var service = new StubHttpHandler();
+        var service = new StubHttpHandler().EnqueueJson(OneSlot);
         var (env, o, _) = MakeLoginEnv(flow, "\n", config, service);
 
         Assert.Equal(0, await Run(env, "login"));
         Assert.Equal("Pictures", new ConfigStore(config).Load().RootPath);
-        Assert.Empty(service.Requests);
+        Assert.DoesNotContain(service.Requests, r => r.Method == HttpMethod.Post);
         Assert.Contains("applies changes automatically", o.ToString());
     }
 
     [Fact]
-    public async Task Login_succeeds_when_service_is_not_running()
+    public async Task Login_when_service_is_not_running_prints_only_the_start_hint()
     {
         var flow = new FakeFlow();
         var config = TempConfig();
@@ -309,6 +308,7 @@ public sealed class CliTests
         Assert.Equal(0, await Run(env, "login"));
         Assert.Equal("Pictures", new ConfigStore(config).Load().RootPath);
         Assert.Contains("systemctl --user start onedrive-wallpaper", o.ToString());
+        Assert.DoesNotContain("applies changes automatically", o.ToString());
     }
 
     [Fact]

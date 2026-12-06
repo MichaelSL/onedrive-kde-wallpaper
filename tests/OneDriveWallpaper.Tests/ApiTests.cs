@@ -32,6 +32,7 @@ public sealed class ApiTests : IAsyncLifetime
     private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 12, 5, 11, 0, 0, TimeSpan.Zero));
     private AppConfig _config = new() { RootPath = "Pictures" };
     private TestOptionsMonitor<AppConfig> _monitor = null!;
+    private Func<TestOptionsMonitor<AppConfig>, Task<ITokenProvider>>? _tokensFactory;
     private WebApplication? _app;
     private HttpClient _http = null!;
 
@@ -66,7 +67,8 @@ public sealed class ApiTests : IAsyncLifetime
         foreach (var p in photos) _graph.Thumbnails[p.Id] = Thumb;
 
         _monitor = new TestOptionsMonitor<AppConfig>(_config);
-        var deps = new ServiceDeps(_monitor, _store, _graph, _tokens, _time, TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin"),
+        var tokens = _tokensFactory is null ? _tokens : await _tokensFactory(_monitor);
+        var deps = new ServiceDeps(_monitor, _store, _graph, tokens, _time, TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin"),
             new FixedRandom(), Path.Combine(_root, "cache"));
         _app = ServiceHost.Build(deps, b => b.WebHost.UseTestServer());
         await _app.StartAsync();
@@ -436,6 +438,34 @@ public sealed class ApiTests : IAsyncLifetime
         _time.Advance(TimeSpan.FromMinutes(5));
         await worker.WaitForCyclesAsync(3).WaitAsync(Timeout);
         Assert.Equal(polls + 1, _graph.DeltaRequests.Count);
+    }
+
+    [Fact]
+    public async Task Client_id_and_root_edit_syncs_as_soon_as_the_new_provider_is_ready()
+    {
+        ReloadingTokenProvider? reloading = null;
+        var release = new TaskCompletionSource<ITokenProvider>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _config = new AppConfig();
+        _tokensFactory = async monitor => reloading = await ReloadingTokenProvider.CreateAsync(
+            monitor,
+            id => id is null ? Task.FromResult<ITokenProvider>(new FakeTokenProvider(null, AuthState.NotConfigured)) : release.Task,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        var worker = await StartAsync(Photo("a"));
+        Assert.Equal("not signed in", worker.LastError);
+
+        // The RootPath wake runs while the new provider is still being built: still blocked.
+        _monitor.Set(new AppConfig { ClientId = "client", RootPath = "Pictures" });
+        await worker.WaitForCyclesAsync(2).WaitAsync(Timeout);
+        Assert.Empty(_graph.DeltaRequests);
+
+        // No clock advance: the finished rebuild wakes the worker instead of the 60 s recheck.
+        release.SetResult(_tokens);
+        await reloading!.PendingSwap.WaitAsync(Timeout);
+        await worker.WaitForCyclesAsync(3).WaitAsync(Timeout);
+
+        Assert.Equal([null], _graph.DeltaRequests);
+        Assert.Null(worker.LastError);
+        reloading.Dispose();
     }
 
     [Fact]

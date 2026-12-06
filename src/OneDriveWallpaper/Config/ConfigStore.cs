@@ -21,7 +21,9 @@ public sealed class ConfigStore(string path)
 
         try
         {
-            return JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(path), Options) ?? new AppConfig();
+            return JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(path), Options)
+                ?? throw new InvalidOperationException(
+                    $"Invalid JSON in config file '{path}': expected an object, found null.");
         }
         catch (JsonException ex)
         {

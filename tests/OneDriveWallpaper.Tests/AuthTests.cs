@@ -202,6 +202,43 @@ public class AuthTests
     }
 
     [Fact]
+    public async Task Reloading_provider_applies_a_client_id_edited_during_startup()
+    {
+        var config = new TestOptionsMonitor<AppConfig>(new AppConfig { ClientId = "a" });
+        var created = new List<string?>();
+        Task<ITokenProvider> Create(string? id)
+        {
+            created.Add(id);
+            if (id == "a") config.Set(new AppConfig { ClientId = "b" }); // edited while the first provider is built
+            return Task.FromResult<ITokenProvider>(new FakeTokenProvider("token-" + id));
+        }
+
+        using var provider = await ReloadingTokenProvider.CreateAsync(config, Create, NullLogger.Instance);
+        await provider.PendingSwap;
+
+        Assert.Equal(["a", "b"], created);
+        Assert.Equal("token-b", await provider.GetAccessTokenAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Reloading_provider_raises_Changed_after_a_rebuild()
+    {
+        var config = new TestOptionsMonitor<AppConfig>(new AppConfig { ClientId = "a" });
+        using var provider = await ReloadingTokenProvider.CreateAsync(
+            config, id => Task.FromResult<ITokenProvider>(new FakeTokenProvider("token-" + id)), NullLogger.Instance);
+        var changed = 0;
+        provider.Changed += () => changed++;
+
+        config.Set(new AppConfig { ClientId = "a", RootPath = "x" });
+        await provider.PendingSwap;
+        Assert.Equal(0, changed);
+
+        config.Set(new AppConfig { ClientId = "b" });
+        await provider.PendingSwap;
+        Assert.Equal(1, changed);
+    }
+
+    [Fact]
     public async Task Reloading_provider_keeps_current_provider_when_rebuild_fails()
     {
         var config = new TestOptionsMonitor<AppConfig>(new AppConfig { ClientId = "a" });

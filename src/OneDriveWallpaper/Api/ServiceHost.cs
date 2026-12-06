@@ -62,7 +62,7 @@ public static class ServiceHost
             sp.GetRequiredService<ILogger<IndexerWorker>>()));
         s.AddHostedService(sp => sp.GetRequiredService<IndexerWorker>());
         s.AddSingleton(sp => new ConfigReactions(
-            deps.Config, sp.GetRequiredService<IndexerWorker>(), port, sp.GetRequiredService<ILogger<ConfigReactions>>()));
+            deps.Config, deps.Tokens, sp.GetRequiredService<IndexerWorker>(), port, sp.GetRequiredService<ILogger<ConfigReactions>>()));
         s.AddSingleton(sp =>
         {
             var worker = sp.GetRequiredService<IndexerWorker>();
