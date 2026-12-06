@@ -3,6 +3,7 @@ using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OneDriveWallpaper.Config;
+using OneDriveWallpaper.Graph;
 using OneDriveWallpaper.Images;
 using OneDriveWallpaper.Index;
 using OneDriveWallpaper.Picking;
@@ -17,6 +18,8 @@ public sealed record SlotView(long? PhotoId, string? ImageUrl, string? TakenDate
 /// background and keeps the photos in use pinned in the image cache. Slot mutations are serialised.
 /// Rotations and prefetches run on the service lifetime, not on the caller's token: a request that gives up only
 /// stops waiting, the rotation finishes and its result is kept. Concurrent polls of one slot share one run.
+/// Every fetch is bounded by <see cref="FetchTimeout"/>, and a rotation stops trying the network after its first
+/// network failure, so the gate is never held for long. Exclusions take effect for polls without waiting for the gate.
 /// </summary>
 public sealed class SlotService(
     IndexStore store,
@@ -29,6 +32,10 @@ public sealed class SlotService(
     ILogger<SlotService>? log = null) : IDisposable
 {
     private const int MaxRetryPicks = 5;
+    /// <summary>A single photo fetch (thumbnail plus, if needed, the original) gives up after this long.</summary>
+    public static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(20);
+    /// <summary>How long a poll whose current photo was just excluded waits for its replacement before hiding it.</summary>
+    private static readonly TimeSpan ExcludedPollWait = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan StaleSlotAge = TimeSpan.FromDays(7);
     private static readonly TimeSpan RecentlyShown = TimeSpan.FromDays(30);
     private static readonly TimeSpan PrefetchRetryInterval = TimeSpan.FromMinutes(1);
@@ -39,7 +46,7 @@ public sealed class SlotService(
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _prefetchLock = new();
     private readonly HashSet<Task> _prefetches = [];
-    private readonly Dictionary<string, (Task Task, DateTimeOffset StartedAt)> _prefetchBySlot = [];
+    private readonly Dictionary<string, Prefetch> _prefetchBySlot = [];
     private readonly CancellationTokenSource _lifetime = new();
     private readonly object _pollLock = new();
     private readonly Dictionary<string, Task<SlotView>> _polls = [];
@@ -61,9 +68,36 @@ public sealed class SlotService(
 
     /// <summary>
     /// The slot's view, rotating first when due. Joins a poll of the same slot that is already running;
-    /// <paramref name="ct"/> only bounds the wait.
+    /// <paramref name="ct"/> only bounds the wait. Never returns an excluded photo: when the slot's current photo is
+    /// excluded and its replacement is not ready within <see cref="ExcludedPollWait"/> (e.g. another rotation holds the
+    /// gate), the view has no photo, and the replacement is picked up by a later poll.
     /// </summary>
-    public Task<SlotView> GetCurrentAsync(string slotId, int w, int h, int intervalMinutes, CancellationToken ct)
+    public async Task<SlotView> GetCurrentAsync(string slotId, int w, int h, int intervalMinutes, CancellationToken ct)
+    {
+        var work = StartPoll(slotId, w, h, intervalMinutes);
+        SlotView view;
+        if (store.GetSlot(slotId) is { CurrentPhoto: long shown } && store.IsExcluded(shown))
+        {
+            try
+            {
+                view = await work.WaitAsync(ExcludedPollWait, time, ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return Hidden;
+            }
+        }
+        else
+        {
+            view = await work.WaitAsync(ct).ConfigureAwait(false);
+        }
+        // An exclusion recorded while the poll ran.
+        return view.PhotoId is long p && store.IsExcluded(p) ? Hidden : view;
+    }
+
+    private static readonly SlotView Hidden = new(null, null, null, false, null, "offline");
+
+    private Task<SlotView> StartPoll(string slotId, int w, int h, int intervalMinutes)
     {
         Task<SlotView>? work;
         lock (_pollLock)
@@ -81,7 +115,7 @@ public sealed class SlotService(
                 }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
         }
-        return work.WaitAsync(ct);
+        return work;
     }
 
     /// <summary>Rotates the slot now. Throws <see cref="KeyNotFoundException"/> for an unknown slot.</summary>
@@ -89,8 +123,15 @@ public sealed class SlotService(
 
     public Task NextAllAsync(CancellationToken ct) => Detached(NextAllCoreAsync, ct);
 
-    /// <summary>Excludes the photo, then rotates every slot currently showing it.</summary>
-    public Task ExcludeAsync(long photoId, CancellationToken ct) => Detached(t => ExcludeCoreAsync(photoId, t), ct);
+    /// <summary>
+    /// Excludes the photo, then rotates every slot currently showing it. The exclusion is recorded at once (polls stop
+    /// returning the photo even while another rotation holds the gate); only the rotations wait for the gate.
+    /// </summary>
+    public Task ExcludeAsync(long photoId, CancellationToken ct)
+    {
+        store.Exclude(photoId);
+        return Detached(t => RotateAwayFromAsync(photoId, t), ct);
+    }
 
     private Task<T> Detached<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct)
     {
@@ -142,7 +183,7 @@ public sealed class SlotService(
                 }
                 else
                 {
-                    var (r, offline) = await RenditionOfCurrentAsync(row, ct).ConfigureAwait(false);
+                    var (r, offline) = await RenditionOfCurrentAsync(row, new FetchState(), ct).ConfigureAwait(false);
                     if (r is not null)
                     {
                         if (row.NextPhoto is null) RetryPrefetch(row);
@@ -188,12 +229,11 @@ public sealed class SlotService(
         }
     }
 
-    private async Task ExcludeCoreAsync(long photoId, CancellationToken ct)
+    private async Task RotateAwayFromAsync(long photoId, CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            store.Exclude(photoId);
             var ctx = NewContext();
             foreach (var slot in store.GetSlots().Where(s => s.CurrentPhoto == photoId))
                 if (store.GetSlot(slot.Id) is { } row) await RotateAsync(row, ctx, ct).ConfigureAwait(false);
@@ -238,7 +278,14 @@ public sealed class SlotService(
         DateTimeOffset Now,
         DateOnly Today,
         DateTimeOffset StartOfToday,
-        Dictionary<long, EligibleCandidate> Eligible);
+        Dictionary<long, EligibleCandidate> Eligible,
+        FetchState Fetch);
+
+    /// <summary>Shared by the fetches of one operation: after a network failure the rest of it uses only the cache.</summary>
+    private sealed class FetchState
+    {
+        public bool NetworkFailed { get; set; }
+    }
 
     private Context NewContext()
     {
@@ -248,7 +295,7 @@ public sealed class SlotService(
         var midnight = local.Date;
         var startOfToday = new DateTimeOffset(midnight, tz.GetUtcOffset(midnight));
         return new Context(eligible.List, config().OnThisDayProbability, now, DateOnly.FromDateTime(midnight), startOfToday,
-            eligible.ById);
+            eligible.ById, new FetchState());
     }
 
     /// <summary>
@@ -267,7 +314,7 @@ public sealed class SlotService(
             cache.Evict(Pinned());
             return Empty(ctx);
         }
-        var (r, offline) = await RenditionOfCurrentAsync(row, ct).ConfigureAwait(false);
+        var (r, offline) = await RenditionOfCurrentAsync(row, ctx.Fetch, ct).ConfigureAwait(false);
         return View(row, r, offline, ctx);
     }
 
@@ -303,34 +350,37 @@ public sealed class SlotService(
     /// <summary>
     /// Picks and fetches a replacement, in order: the picker's on-this-day pick; the prefetched next photo (when still
     /// eligible and free); the picker's random pick and up to five further distinct picks; then (offline fallback) a
-    /// cached eligible photo, preferring ones not shown in the current bag epoch or the last 30 days.
+    /// cached eligible photo, preferring ones not shown in the current bag epoch or the last 30 days. After the first
+    /// fetch that fails for a network reason (Graph unavailable or timed out) it goes straight to the cache fallback.
     /// </summary>
     private async Task<(CachedRendition Rendition, bool OnThisDay, bool Offline)?> ChooseAsync(
         SlotRow row, Context ctx, HashSet<long> tried, bool upgrade, CancellationToken ct)
     {
         var busy = BusyFor(row);
+        var down = ctx.Fetch;
 
         var first = Pick(ctx, ctx.POnThisDay, busy);
-        if (first is { IsOnThisDay: true })
+        if (first is { IsOnThisDay: true } && !down.NetworkFailed)
         {
-            if (await TryFetchAsync(first.PhotoId, row, tried, ct).ConfigureAwait(false) is { } otd) return (otd, true, false);
+            if (await TryFetchAsync(first.PhotoId, row, tried, down, ct).ConfigureAwait(false) is { } otd) return (otd, true, false);
             if (upgrade) return null;
         }
 
-        if (row.NextPhoto is long next && ctx.Eligible.ContainsKey(next) && !busy.Contains(next)
-            && await TryFetchAsync(next, row, tried, ct).ConfigureAwait(false) is { } prefetched)
+        if (!down.NetworkFailed && row.NextPhoto is long next && ctx.Eligible.ContainsKey(next) && !busy.Contains(next)
+            && await TryFetchAsync(next, row, tried, down, ct).ConfigureAwait(false) is { } prefetched)
             return (prefetched, false, false);
-        if (upgrade && tried.Count > 0) return null;
+        if (upgrade && (tried.Count > 0 || down.NetworkFailed)) return null;
 
-        if (first is not null && await TryFetchAsync(first.PhotoId, row, tried, ct).ConfigureAwait(false) is { } r0)
+        if (!down.NetworkFailed && first is not null
+            && await TryFetchAsync(first.PhotoId, row, tried, down, ct).ConfigureAwait(false) is { } r0)
             return (r0, first.IsOnThisDay, false);
         if (upgrade) return null;
 
-        for (var i = 0; i < MaxRetryPicks; i++)
+        for (var i = 0; i < MaxRetryPicks && !down.NetworkFailed; i++)
         {
             var pick = Pick(ctx, ctx.POnThisDay, new HashSet<long>(busy.Concat(tried)));
             if (pick is null) break;
-            if (await TryFetchAsync(pick.PhotoId, row, tried, ct).ConfigureAwait(false) is { } r)
+            if (await TryFetchAsync(pick.PhotoId, row, tried, down, ct).ConfigureAwait(false) is { } r)
                 return (r, pick.IsOnThisDay, false);
         }
 
@@ -357,17 +407,36 @@ public sealed class SlotService(
     private PickResult? Pick(Context ctx, double pOnThisDay, IReadOnlySet<long> busy) =>
         picker.Pick(ctx.EligibleList, pOnThisDay, ctx.Today, ctx.Now, ctx.StartOfToday, busy);
 
-    private async Task<CachedRendition?> TryFetchAsync(long photoId, SlotRow row, HashSet<long> tried, CancellationToken ct)
+    private async Task<CachedRendition?> TryFetchAsync(
+        long photoId, SlotRow row, HashSet<long> tried, FetchState state, CancellationToken ct)
     {
         if (!tried.Add(photoId)) return null;
-        return await EnsureAsync(photoId, row.Width, row.Height, ct).ConfigureAwait(false);
+        return await EnsureAsync(photoId, row.Width, row.Height, state, ct).ConfigureAwait(false);
     }
 
-    private async Task<CachedRendition?> EnsureAsync(long photoId, int w, int h, CancellationToken ct)
+    /// <summary>
+    /// Fetches a rendition within <see cref="FetchTimeout"/>; null on any failure. A timeout or an unavailable Graph
+    /// marks <paramref name="state"/> as network-failed. Only cancellation of <paramref name="ct"/> propagates.
+    /// </summary>
+    private async Task<CachedRendition?> EnsureAsync(long photoId, int w, int h, FetchState state, CancellationToken ct)
     {
+        using var timeout = new CancellationTokenSource(FetchTimeout, time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         try
         {
-            return await fetcher.EnsureAsync(photoId, w, h, ct).ConfigureAwait(false);
+            return await fetcher.EnsureAsync(photoId, w, h, linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            _log.LogWarning("Fetching photo {PhotoId} timed out after {Timeout}.", photoId, FetchTimeout);
+            state.NetworkFailed = true;
+            return null;
+        }
+        catch (GraphUnavailableException ex)
+        {
+            _log.LogWarning(ex, "Fetching photo {PhotoId} failed: OneDrive unavailable.", photoId);
+            state.NetworkFailed = true;
+            return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -376,11 +445,16 @@ public sealed class SlotService(
         }
     }
 
-    /// <summary>The current photo at the slot's size, else any cached rendition of it (offline).</summary>
-    private async Task<(CachedRendition? Rendition, bool Offline)> RenditionOfCurrentAsync(SlotRow row, CancellationToken ct)
+    /// <summary>
+    /// The current photo at the slot's size, else any cached rendition of it (offline). Skips the network when this
+    /// operation already had a network failure.
+    /// </summary>
+    private async Task<(CachedRendition? Rendition, bool Offline)> RenditionOfCurrentAsync(
+        SlotRow row, FetchState state, CancellationToken ct)
     {
         var id = row.CurrentPhoto!.Value;
-        if (await EnsureAsync(id, row.Width, row.Height, ct).ConfigureAwait(false) is { } r) return (r, false);
+        if (!state.NetworkFailed && await EnsureAsync(id, row.Width, row.Height, state, ct).ConfigureAwait(false) is { } r)
+            return (r, false);
         return (cache.TryGetAny(id), true);
     }
 
@@ -408,15 +482,32 @@ public sealed class SlotService(
         return pinned;
     }
 
+    /// <param name="Superseded">Cancelled when a newer prefetch for the slot starts. Never disposed: it has no timer or handle.</param>
+    private sealed record Prefetch(Task Task, DateTimeOffset StartedAt, CancellationTokenSource Superseded);
+
+    /// <summary>
+    /// Starts the slot's prefetch. At most one runs per slot: a newer one cancels the older (whose slot has moved on)
+    /// and waits for it to finish before starting.
+    /// </summary>
     private void StartPrefetch(string slotId, long current)
     {
-        var token = _lifetime.Token;
-        var task = Task.Run(() => PrefetchAsync(slotId, current, token), CancellationToken.None);
+        var superseded = new CancellationTokenSource();
+        Task task;
+        Prefetch? older;
         lock (_prefetchLock)
         {
+            older = _prefetchBySlot.GetValueOrDefault(slotId);
+            var olderTask = older?.Task ?? Task.CompletedTask;
+            task = Task.Run(async () =>
+            {
+                await olderTask.ConfigureAwait(false); // never faults
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, superseded.Token);
+                await PrefetchAsync(slotId, current, linked.Token).ConfigureAwait(false);
+            }, CancellationToken.None);
             _prefetches.Add(task);
-            _prefetchBySlot[slotId] = (task, time.GetUtcNow());
+            _prefetchBySlot[slotId] = new Prefetch(task, time.GetUtcNow(), superseded);
         }
+        older?.Superseded.Cancel();
         task.ContinueWith(t => { lock (_prefetchLock) _prefetches.Remove(t); }, CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
@@ -460,7 +551,7 @@ public sealed class SlotService(
             }
             if (pick is null) return;
 
-            if (await EnsureAsync(pick.PhotoId, w, h, ct).ConfigureAwait(false) is null) return;
+            if (await EnsureAsync(pick.PhotoId, w, h, new FetchState(), ct).ConfigureAwait(false) is null) return;
 
             await _gate.WaitAsync(ct).ConfigureAwait(false);
             try
@@ -478,7 +569,7 @@ public sealed class SlotService(
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Service shutting down.
+            // Service shutting down, or superseded by a newer prefetch for the slot.
         }
         catch (Exception ex)
         {

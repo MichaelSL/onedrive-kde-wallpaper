@@ -199,13 +199,17 @@ public sealed class IndexStore : IDisposable
             CREATE TABLE IF NOT EXISTS cache_entries(file TEXT PRIMARY KEY, photo_id INTEGER, bytes INTEGER NOT NULL, last_access TEXT NOT NULL);
             """);
         // Version 1 is the schema above; later versions are applied as migrations so existing databases upgrade in place.
+        // Each migration checks the schema itself rather than trusting user_version, and runs in one transaction with
+        // the user_version write, so an interrupted or repeated migration never fails on reopen.
         var version = Convert.ToInt32(Scalar("PRAGMA user_version"), CultureInfo.InvariantCulture);
-        if (version < 2)
+        if (version >= SchemaVersion) return;
+        InTx(() =>
         {
             // An offline (cache-fallback) pick is provisional: the next poll that can fetch replaces it.
-            Exec("ALTER TABLE slots ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0");
-        }
-        Exec(string.Create(CultureInfo.InvariantCulture, $"PRAGMA user_version = {SchemaVersion}"));
+            if (Scalar("SELECT 1 FROM pragma_table_info('slots') WHERE name = 'provisional'") is null)
+                Exec("ALTER TABLE slots ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0");
+            Exec(string.Create(CultureInfo.InvariantCulture, $"PRAGMA user_version = {SchemaVersion}"));
+        });
     }
 
     public const int SchemaVersion = 2;

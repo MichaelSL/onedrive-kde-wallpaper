@@ -25,6 +25,12 @@ public sealed class FakeGraphClient : IGraphClient
     /// <summary>Completes when a thumbnail request starts waiting on <see cref="HoldNextThumbnail"/>.</summary>
     public TaskCompletionSource ThumbnailHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    /// <summary>When set, every thumbnail request awaits this first (item id, request token), e.g. to hang or to count overlap.</summary>
+    public Func<string, CancellationToken, Task>? OnThumbnail { get; set; }
+
+    /// <summary>When set, content downloads throw this.</summary>
+    public Exception? ContentError { get; set; }
+
     /// <summary>Queues a response (DeltaPage or Exception) for the given link; later requests reuse the last one.</summary>
     public FakeGraphClient On(string? link, object pageOrException)
     {
@@ -65,6 +71,7 @@ public sealed class FakeGraphClient : IGraphClient
             ThumbnailHeld.TrySetResult();
             await hold.WaitAsync(ct);
         }
+        if (OnThumbnail is { } hook) await hook(itemId, ct);
         if (Offline) throw new GraphUnavailableException("offline");
         return Thumbnails.TryGetValue(itemId, out var b) ? b : null;
     }
@@ -73,6 +80,7 @@ public sealed class FakeGraphClient : IGraphClient
     {
         ContentCalls++;
         if (Offline) throw new GraphUnavailableException("offline");
+        if (ContentError is { } error) throw error;
         return Contents.TryGetValue(itemId, out var b) ? Task.FromResult(b) : throw new FileNotFoundException(itemId);
     }
 }

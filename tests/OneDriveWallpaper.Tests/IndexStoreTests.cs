@@ -389,6 +389,42 @@ public sealed class IndexStoreTests
     }
 
     [Fact]
+    public void Migration_tolerates_reset_user_version_when_column_exists()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "odw-mig-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var db = Path.Combine(dir, "index.db");
+        try
+        {
+            using (var s = new IndexStore(db))
+                s.SaveSlot(new SlotRow("a", 1440, 320, 240, 7, false, null, null, DateTimeOffset.UnixEpoch) with { Provisional = true });
+            // E.g. a crash between the ALTER and the user_version write of an earlier, non-transactional migration.
+            using (var c = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db};Pooling=False"))
+            {
+                c.Open();
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "PRAGMA user_version = 1";
+                cmd.ExecuteNonQuery();
+            }
+
+            using (var s = new IndexStore(db))
+                Assert.True(s.GetSlot("a")!.Provisional);
+
+            using (var c = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db};Pooling=False"))
+            {
+                c.Open();
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "PRAGMA user_version";
+                Assert.Equal((long)IndexStore.SchemaVersion, cmd.ExecuteScalar());
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
     public void Version_1_database_is_migrated_and_keeps_slots()
     {
         var dir = Path.Combine(Path.GetTempPath(), "odw-mig-" + Guid.NewGuid().ToString("N"));

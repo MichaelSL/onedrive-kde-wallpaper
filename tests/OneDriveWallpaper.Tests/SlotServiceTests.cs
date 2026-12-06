@@ -614,6 +614,102 @@ public sealed class SlotServiceTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
+    /// <summary>Every thumbnail request hangs until cancelled; <paramref name="started"/> completes on the first.</summary>
+    private void HangGraph(TaskCompletionSource started) =>
+        _graph.OnThumbnail = async (_, ct) =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+
+    [Fact]
+    public async Task Hanging_fetch_times_out_and_rotation_falls_back_to_cache()
+    {
+        var store = NewStore();
+        Seed(store, 5);
+        var h = New(store);
+        Assert.NotNull(await h.Fetcher.EnsureAsync(2, 640, 480, CancellationToken.None));
+        var thumbs = _graph.ThumbnailCalls;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        HangGraph(started);
+
+        var pending = Current(h, "a");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        _time.Advance(SlotService.FetchTimeout); // one fetch timeout: no further network attempt may follow
+        var v = await pending.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(2, v.PhotoId);
+        Assert.Equal("offline", v.State);
+        Assert.Equal(thumbs + 1, _graph.ThumbnailCalls);
+        await h.Svc.PendingPrefetch.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public async Task Excluded_photo_is_not_returned_while_another_rotation_holds_the_gate()
+    {
+        var store = NewStore();
+        Seed(store, 5);
+        var h = New(store);
+        var shown = (await Current(h, "a")).PhotoId!.Value;
+        await h.Svc.PendingPrefetch;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        HangGraph(started);
+        var stuck = Current(h, "b"); // a new screen: its rotation hangs on the network, holding the gate
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200)))
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h.Svc.ExcludeAsync(shown, cts.Token));
+        Assert.True(store.IsExcluded(shown)); // recorded even though the rotation could not run yet
+
+        var poll = Current(h, "a");
+        _time.Advance(TimeSpan.FromSeconds(1));
+        var v = await poll.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.NotEqual(shown, v.PhotoId);
+        Assert.Null(v.ImageUrl);
+        Assert.False(stuck.IsCompleted);
+        h.Svc.Dispose();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stuck.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task At_most_one_prefetch_runs_per_slot()
+    {
+        var store = NewStore();
+        Seed(store, 6);
+        var h = New(store);
+        var calls = 0;
+        var holding = false;
+        var overlapped = false;
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _graph.OnThumbnail = async (_, ct) =>
+        {
+            var n = Interlocked.Increment(ref calls);
+            if (n == 2)
+            {
+                // The first prefetch hangs.
+                Volatile.Write(ref holding, true);
+                held.SetResult();
+                try { await Task.Delay(Timeout.Infinite, ct); }
+                finally { Volatile.Write(ref holding, false); }
+            }
+            else if (n >= 4 && Volatile.Read(ref holding))
+            {
+                overlapped = true; // a second prefetch for the slot started while the first was still in flight
+            }
+        };
+
+        Assert.Equal(1, (await Current(h, "a")).PhotoId);
+        await held.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var next = await h.Svc.NextAsync("a", CancellationToken.None); // call 3; starts the slot's next prefetch
+        await h.Svc.PendingPrefetch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(overlapped);
+        Assert.Equal(4, calls);
+        Assert.NotNull(store.GetSlot("a")!.NextPhoto);
+        Assert.NotEqual(next.PhotoId, store.GetSlot("a")!.NextPhoto);
+    }
+
     [Fact]
     public async Task Not_due_poll_does_not_scan_candidates_or_rewrite_the_slot()
     {

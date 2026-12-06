@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using Microsoft.Extensions.Time.Testing;
+using OneDriveWallpaper.Graph;
 using OneDriveWallpaper.Images;
 using OneDriveWallpaper.Index;
 using OneDriveWallpaper.Tests.Fakes;
@@ -223,14 +224,31 @@ public sealed class ImageTests : IDisposable
         Assert.Equal((300, 400), ImageTools.Probe(WithOrientation(MakeImage(400, 300), 6)));
 
     [Fact]
-    public async Task Offline_returns_null_and_writes_nothing()
+    public async Task Offline_throws_unavailable_and_writes_nothing()
     {
         var id = Seed();
         _graph.Offline = true;
         var fetcher = NewFetcher(out _);
 
-        Assert.Null(await fetcher.EnsureAsync(id, 1920, 1080, CancellationToken.None));
+        // The caller (rotation) tells a network failure apart from an unusable photo.
+        await Assert.ThrowsAsync<GraphUnavailableException>(() => fetcher.EnsureAsync(id, 1920, 1080, CancellationToken.None));
         Assert.Empty(Directory.GetFiles(_dir));
+    }
+
+    [Fact]
+    public async Task Small_thumbnail_is_used_when_original_download_is_unavailable()
+    {
+        var id = Seed();
+        var thumb = MakeImage(400, 300);
+        _graph.Thumbnails["item1"] = thumb;
+        _graph.ContentError = new GraphUnavailableException("timeout");
+        var fetcher = NewFetcher(out _);
+
+        var r = await fetcher.EnsureAsync(id, 1920, 1080, CancellationToken.None);
+
+        Assert.NotNull(r);
+        Assert.Equal(1, _graph.ContentCalls);
+        Assert.Equal(thumb, File.ReadAllBytes(r.Path));
     }
 
     [Fact]

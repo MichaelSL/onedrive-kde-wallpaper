@@ -53,21 +53,30 @@ fi
 
 echo "Installing in $MODE mode"
 
-# Start from an empty library directory so files dropped by a newer version never linger.
+# Build into a fresh staging directory, then swap it in: files dropped by a newer version never linger, and a
+# failed build or copy (set -e stops the script) leaves the previous install intact.
 case "$LIB_DIR" in
     */onedrive-wallpaper) ;;
     *) die "refusing to clear unexpected library directory '$LIB_DIR'" ;;
 esac
 [ -n "${LIB_DIR%/onedrive-wallpaper}" ] || die "refusing to clear '$LIB_DIR'"
-run rm -rf "$LIB_DIR"
-run mkdir -p "$LIB_DIR" "$BIN_DIR" "$UNIT_DIR"
+NEW_LIB_DIR="$LIB_DIR.new"
+run rm -rf "$NEW_LIB_DIR"
+run mkdir -p "$NEW_LIB_DIR" "$BIN_DIR" "$UNIT_DIR"
 
 if [ "$MODE" = release ]; then
-    run cp -a "$SCRIPT_DIR/bin/." "$LIB_DIR/"
+    run cp -a "$SCRIPT_DIR/bin/." "$NEW_LIB_DIR/"
+else
+    run dotnet publish "$SCRIPT_DIR/src/OneDriveWallpaper" -c Release -o "$NEW_LIB_DIR"
+fi
+
+run rm -rf "$LIB_DIR"
+run mv "$NEW_LIB_DIR" "$LIB_DIR"
+
+if [ "$MODE" = release ]; then
     # Self-contained build: no DOTNET_ROOT needed; drop any stale drop-in.
     run rm -rf "$DROPIN_DIR"
 else
-    run dotnet publish "$SCRIPT_DIR/src/OneDriveWallpaper" -c Release -o "$LIB_DIR"
     dotnet_real="$(readlink -f "$(command -v dotnet)")"
     dotnet_root="$(dirname "$dotnet_real")"
     run mkdir -p "$DROPIN_DIR"

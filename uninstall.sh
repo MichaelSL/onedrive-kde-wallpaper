@@ -56,7 +56,7 @@ fi
 run rm -f "$UNIT_DIR/$UNIT.service"
 run rm -rf "$UNIT_DIR/$UNIT.service.d"
 run rm -f "$BIN_LINK"
-run rm -rf "$LIB_DIR"
+run rm -rf "$LIB_DIR" "$LIB_DIR.new" # .new: staging left by a failed install
 
 if command -v systemctl >/dev/null 2>&1; then
     run systemctl --user daemon-reload || true
