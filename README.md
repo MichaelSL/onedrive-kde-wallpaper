@@ -14,14 +14,45 @@ Features: per-screen rotation, a mix of random photos and "on this day" photos, 
 
 ## Azure app registration
 
-The service signs in to OneDrive with your own app registration, so you control the access it has.
+The service signs in to OneDrive with your own app registration, so you control the access it has. The registration signs in **personal Microsoft accounts only**, is a public client (device-code sign-in, no secret), and asks for the delegated Microsoft Graph permissions `Files.Read` and `offline_access` only.
 
-1. Sign in to the [Microsoft Entra admin center](https://entra.microsoft.com). If your account has no tenant, create a free one first (the Azure free sign-up creates it).
-2. Go to **App registrations** and choose **New registration**.
-3. Name it anything (for example "OneDrive Wallpaper"). Under **Supported account types** choose **Personal Microsoft accounts only**. Leave the redirect URI empty and register.
-4. Open **Authentication**, and under **Advanced settings** set **Allow public client flows** to **Yes**. Save.
-5. Open **API permissions**, choose **Add a permission**, then **Microsoft Graph**, **Delegated permissions**, and add `Files.Read`.
-6. On the **Overview** page, copy the **Application (client) ID**. You will paste it into `onedrive-wallpaper login`.
+An app registration has to live in a Microsoft Entra tenant (directory), even though it signs in personal accounts. A personal Microsoft account (outlook.com, hotmail.com, live.com) does not come with one. If you have none, create a [free Azure account](https://azure.microsoft.com/free/) with your Microsoft account: sign-up creates a tenant and makes you its Global Administrator. The Microsoft 365 Developer Program sandbox is only for qualifying subscribers, so the free Azure account is the usual route.
+
+### Quick setup (Azure CLI)
+
+With the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) installed, from a clone of this repository:
+
+```sh
+az login --allow-no-subscriptions      # --allow-no-subscriptions: the tenant needs no Azure subscription
+scripts/create-azure-app.sh --write-config
+onedrive-wallpaper login               # signs in and asks for the photo folder
+```
+
+The script creates the registration "OneDrive Photos Wallpaper (<hostname>)", adds the permissions (looking their ids up from Microsoft Graph), prints the **Application (client) ID**, and with `--write-config` stores it as `clientId` in `config.json` (other keys are kept). Running it again reuses the registration with that name and brings its settings up to date. Other options: `--name <display name>`, `--dry-run` (print the `az` commands without running them; needs no sign-in), `--delete` (remove the registration, asks first; `--yes` skips the question), `--help`.
+
+### Manual setup (Entra admin center)
+
+1. Sign in to the [Microsoft Entra admin center](https://entra.microsoft.com) with the account that owns your tenant. If you have several directories, pick the right one with the **Settings** icon (top bar) → **Directories + subscriptions**.
+2. Browse to **Entra ID** → **App registrations** and choose **New registration**.
+3. Fill in the form:
+   - **Name**: anything, for example "OneDrive Photos Wallpaper".
+   - **Supported account types**: **Personal Microsoft accounts only**.
+   - **Redirect URI**: platform **Public client/native (mobile & desktop)**, value `https://login.microsoftonline.com/common/oauth2/nativeclient`.
+   - Choose **Register**.
+4. Open **Authentication**. Under **Advanced settings**, set **Allow public client flows** (**Enable the following mobile and desktop flows**) to **Yes**, then **Save**. Device-code sign-in fails without it.
+5. Open **Manifest** and check that `"requestedAccessTokenVersion"` (inside `"api"`) is `2`; personal-account apps require it. If it is `null` or `1`, change it to `2` and **Save**.
+6. Open **API permissions** → **Add a permission** → **Microsoft Graph** → **Delegated permissions**. Search for and tick `Files.Read` and `offline_access`, then **Add permissions**. Skip **Grant admin consent**: you agree to the permissions yourself the first time you sign in.
+7. On the **Overview** page, copy the **Application (client) ID**. Paste it when `onedrive-wallpaper login` asks for it, or put it in `config.json` as `clientId`.
+
+### Sign-in errors
+
+`onedrive-wallpaper login` shows the Microsoft error code when sign-in fails:
+
+- **AADSTS700016** (application not found in the directory): the client ID is wrong, or the registration was deleted. Check `clientId` in `config.json` against the **Overview** page, or rerun the script.
+- **AADSTS7000218** (request body must contain `client_assertion` or `client_secret`): public client flows are off. Set **Allow public client flows** to **Yes** (step 4), or rerun the script.
+- **AADSTS9002332** (application is configured for use by Microsoft Entra users only) or **AADSTS50020** (user account does not exist in tenant): the registration does not accept personal accounts. Rerun the script, which sets the audience, or in **Manifest** set `"requestedAccessTokenVersion": 2` first and then `"signInAudience": "PersonalMicrosoftAccount"`. Or register a new app with **Personal Microsoft accounts only**.
+- **AADSTS65001** (the user hasn't consented to use the application): the permission prompt was declined or skipped. Run `onedrive-wallpaper login` again and accept it.
+- A work or school account cannot sign in: the registration is for personal Microsoft accounts only, so sign in with the personal account that holds your OneDrive photos.
 
 ## Install
 
