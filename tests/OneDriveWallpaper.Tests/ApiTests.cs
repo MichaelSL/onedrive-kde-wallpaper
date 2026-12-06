@@ -117,6 +117,86 @@ public sealed class ApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Forbidden, (await http.PostAsync("/reindex", null)).StatusCode);
     }
 
+    private Task<HttpResponseMessage> GetWithHost(string url, string host)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.Host = host;
+        return _http.SendAsync(req);
+    }
+
+    [Theory]
+    [InlineData("evil.example:47833")]
+    [InlineData("evil.example")]
+    [InlineData("127.0.0.1.evil.example:47833")]
+    [InlineData("localhost:1234")]
+    public async Task Foreign_host_header_is_rejected(string host)
+    {
+        await StartAsync(Photo("a"));
+        Assert.Equal(HttpStatusCode.MisdirectedRequest, (await GetWithHost("/status", host)).StatusCode);
+        Assert.Equal(HttpStatusCode.MisdirectedRequest, (await GetWithHost("/image/1", host)).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("localhost")]
+    [InlineData("localhost:47833")]
+    [InlineData("LOCALHOST:47833")]
+    [InlineData("127.0.0.1:47833")]
+    [InlineData("[::1]:47833")]
+    [InlineData("127.0.0.1")]
+    public async Task Loopback_host_header_is_accepted(string host)
+    {
+        await StartAsync(Photo("a"));
+        Assert.Equal(HttpStatusCode.OK, (await GetWithHost("/status", host)).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("PUT")]
+    [InlineData("DELETE")]
+    [InlineData("PATCH")]
+    [InlineData("OPTIONS")]
+    public async Task Non_get_methods_without_header_are_403(string method)
+    {
+        await StartAsync(Photo("a"));
+        var resp = await _http.SendAsync(new HttpRequestMessage(new HttpMethod(method), "/status"));
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await _http.GetAsync("/status")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Worker_recovers_from_keyring_locked_via_token_provider()
+    {
+        // State only changes when a token is requested (as MsalTokenProvider re-verifies the keyring).
+        _tokens.State = AuthState.KeyringLocked;
+        var worker = await StartAsync(Photo("a"));
+        Assert.Equal("keyring locked", worker.LastError);
+        Assert.Empty(_graph.DeltaRequests);
+        var requests = _tokens.TokenRequests;
+        Assert.True(requests >= 1);
+
+        _tokens.StateOnNextTokenRequest = AuthState.SignedIn;
+        _time.Advance(TimeSpan.FromSeconds(60));
+        await worker.WaitForCyclesAsync(2).WaitAsync(Timeout);
+
+        Assert.True(_tokens.TokenRequests > requests);
+        Assert.Null(worker.LastError);
+        Assert.Equal([null], _graph.DeltaRequests);
+        Assert.Equal("SignedIn", (await GetJson("/status")).GetProperty("authState").GetString());
+    }
+
+    [Fact]
+    public async Task Huge_delta_poll_interval_does_not_fault_the_worker()
+    {
+        _config = _config with { DeltaPollMinutes = int.MaxValue };
+        var worker = await StartAsync(Photo("a"));
+        Assert.Null(worker.LastError);
+
+        // Capped at 24 h: the next delta poll happens a day later.
+        _graph.On("d1", new DeltaPage([], null, "d2"));
+        _time.Advance(TimeSpan.FromHours(24));
+        await worker.WaitForCyclesAsync(2).WaitAsync(Timeout);
+        Assert.Equal([null, "d1"], _graph.DeltaRequests);
+    }
+
     [Fact]
     public async Task Post_without_header_is_403()
     {
@@ -282,13 +362,15 @@ public sealed class ApiTests : IAsyncLifetime
         Assert.NotEqual(first, after.GetProperty("photoId").GetInt64());
         Assert.Equal(1, (await GetJson("/status")).GetProperty("eligibleCount").GetInt32());
 
-        // Unknown photo: still 204.
+        // Unknown photo: still 204, but nothing is recorded.
         Assert.Equal(HttpStatusCode.NoContent, (await Post("/photo/424242/exclude")).StatusCode);
+        Assert.False(_store.IsExcluded(424242));
+        Assert.Equal(1, (await GetJson("/status")).GetProperty("excludedCount").GetInt32());
 
         var reset = await Post("/excluded/reset");
         Assert.Equal(HttpStatusCode.OK, reset.StatusCode);
         var body = JsonDocument.Parse(await reset.Content.ReadAsStringAsync()).RootElement;
-        Assert.Equal(2, body.GetProperty("reset").GetInt32());
+        Assert.Equal(1, body.GetProperty("reset").GetInt32());
         Assert.False(_store.IsExcluded(first));
         Assert.Equal(2, (await GetJson("/status")).GetProperty("eligibleCount").GetInt32());
     }

@@ -9,5 +9,19 @@ public sealed class FakeTokenProvider(string? token = "test-token", AuthState st
 
     public string? Token { get; set; } = token;
 
-    public Task<string?> GetAccessTokenAsync(CancellationToken ct) => Task.FromResult(Token);
+    /// <summary>When set, the next token request switches <see cref="State"/> to it (like a keyring re-check).</summary>
+    public AuthState? StateOnNextTokenRequest { get; set; }
+
+    public int TokenRequests { get; private set; }
+
+    public Task<string?> GetAccessTokenAsync(CancellationToken ct)
+    {
+        TokenRequests++;
+        if (StateOnNextTokenRequest is { } next)
+        {
+            State = next;
+            StateOnNextTokenRequest = null;
+        }
+        return Task.FromResult(Token);
+    }
 }

@@ -70,7 +70,7 @@ public static class ServiceHost
         configure?.Invoke(builder);
 
         var app = builder.Build();
-        ApiEndpoints.Map(app);
+        ApiEndpoints.Map(app, deps.Config.Port);
         return app;
     }
 }

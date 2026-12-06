@@ -33,12 +33,21 @@ internal static class ApiEndpoints
     private const int MinSide = 256, MaxSide = 8192;
     private const int MaxSlotIdLength = 64;
 
-    public static void Map(WebApplication app)
+    private static readonly string[] LoopbackHosts = ["127.0.0.1", "localhost", "[::1]"];
+
+    public static void Map(WebApplication app, int port)
     {
-        // Browser pages can send simple cross-origin POSTs but not custom headers (without a preflight we never answer).
         app.Use((ctx, next) =>
         {
-            if (HttpMethods.IsPost(ctx.Request.Method) && ctx.Request.Headers[ActionHeader] != "1")
+            // DNS rebinding: a page on evil.example resolved to 127.0.0.1 still sends its own Host.
+            if (!IsLoopbackHost(ctx.Request.Host, port, ctx.Connection.LocalPort))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status421MisdirectedRequest;
+                return Task.CompletedTask;
+            }
+            // Browser pages can send simple cross-origin POSTs but not custom headers (without a preflight we never answer).
+            if (!HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method)
+                && ctx.Request.Headers[ActionHeader] != "1")
             {
                 ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
                 return Task.CompletedTask;
@@ -84,9 +93,9 @@ internal static class ApiEndpoints
             return Results.NoContent();
         });
 
-        app.MapPost("/photo/{photoId:long}/exclude", async (long photoId, SlotService slots, CancellationToken ct) =>
+        app.MapPost("/photo/{photoId:long}/exclude", async (long photoId, ServiceDeps d, SlotService slots, CancellationToken ct) =>
         {
-            await slots.ExcludeAsync(photoId, ct);
+            if (d.Store.PhotoExists(photoId)) await slots.ExcludeAsync(photoId, ct);
             return Results.NoContent();
         });
 
@@ -99,25 +108,24 @@ internal static class ApiEndpoints
         });
 
         // Serves only what is already cached; never fetches.
-        app.MapGet("/image/{photoId:long}", async (long photoId, HttpRequest req, HttpResponse resp, ImageCache cache, CancellationToken ct) =>
+        app.MapGet("/image/{photoId:long}", (long photoId, HttpRequest req, HttpResponse resp, ImageCache cache) =>
         {
             var w = Query(req, "w", 0);
             var h = Query(req, "h", 0);
             var path = (w > 0 && h > 0 ? cache.TryGet(photoId, w, h) : null) ?? cache.TryGetAny(photoId)?.Path;
             if (path is null) return Results.NotFound();
-            byte[] bytes;
-            try
-            {
-                bytes = await File.ReadAllBytesAsync(path, ct);
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-            {
-                return Results.NotFound(); // evicted meanwhile
-            }
             resp.Headers.CacheControl = "max-age=86400";
-            return Results.Bytes(bytes, "image/jpeg");
+            return Results.File(path, "image/jpeg");
         });
     }
+
+    /// <summary>
+    /// Loopback names only. Port must be absent (TestServer sends a bare <c>localhost</c>), the configured port, or the
+    /// port the connection actually arrived on (port 0 binds).
+    /// </summary>
+    private static bool IsLoopbackHost(HostString host, int configuredPort, int localPort) =>
+        LoopbackHosts.Contains(host.Host, StringComparer.OrdinalIgnoreCase)
+        && (host.Port is null || host.Port == configuredPort || host.Port == localPort);
 
     private static bool IsValidSlotId(string id) =>
         id.Length is > 0 and <= MaxSlotIdLength && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '-');

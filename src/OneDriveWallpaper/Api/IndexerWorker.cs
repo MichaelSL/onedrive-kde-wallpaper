@@ -20,6 +20,7 @@ public sealed class IndexerWorker(
     ILogger<IndexerWorker> log) : BackgroundService
 {
     private static readonly TimeSpan BlockedRecheck = TimeSpan.FromSeconds(60);
+    private const int MaxPollMinutes = 24 * 60;
 
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly object _lock = new();
@@ -70,6 +71,7 @@ public sealed class IndexerWorker(
         while (!stoppingToken.IsCancellationRequested)
         {
             TimeSpan wait;
+            if (!await RefreshAuthAsync(stoppingToken).ConfigureAwait(false)) return;
             if (BlockedReason() is { } reason)
             {
                 if (SetError(reason)) log.LogInformation("Index sync skipped: {Reason}", reason);
@@ -78,7 +80,7 @@ public sealed class IndexerWorker(
             else
             {
                 if (!await SyncOnceAsync(stoppingToken).ConfigureAwait(false)) return;
-                wait = TimeSpan.FromMinutes(Math.Max(1, config().DeltaPollMinutes));
+                wait = TimeSpan.FromMinutes(Math.Clamp(config().DeltaPollMinutes, 1, MaxPollMinutes));
             }
 
             using var timer = new CancellationTokenSource(wait, time);
@@ -97,6 +99,28 @@ public sealed class IndexerWorker(
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// The token provider only re-checks the keyring / account cache when a token is requested, so ask for one while
+    /// blocked on auth. Returns false only when the host is stopping.
+    /// </summary>
+    private async Task<bool> RefreshAuthAsync(CancellationToken stoppingToken)
+    {
+        if (tokens.State is not (AuthState.KeyringLocked or AuthState.NotSignedIn)) return true;
+        try
+        {
+            await tokens.GetAccessTokenAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "Token refresh failed.");
+        }
+        return true;
     }
 
     private string? BlockedReason() => tokens.State switch
