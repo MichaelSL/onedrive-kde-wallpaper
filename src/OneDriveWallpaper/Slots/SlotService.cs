@@ -32,6 +32,8 @@ public sealed class SlotService(
     private static readonly TimeSpan StaleSlotAge = TimeSpan.FromDays(7);
     private static readonly TimeSpan RecentlyShown = TimeSpan.FromDays(30);
     private static readonly TimeSpan PrefetchRetryInterval = TimeSpan.FromMinutes(1);
+    /// <summary>How often a poll may refresh last_seen and prune stale slots (pruning is at 7 days, so hourly is plenty).</summary>
+    private static readonly TimeSpan Housekeeping = TimeSpan.FromHours(1);
 
     private readonly ILogger _log = log ?? NullLogger<SlotService>.Instance;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -41,6 +43,9 @@ public sealed class SlotService(
     private readonly CancellationTokenSource _lifetime = new();
     private readonly object _pollLock = new();
     private readonly Dictionary<string, Task<SlotView>> _polls = [];
+    private readonly object _eligibleLock = new();
+    private EligibleSet? _eligible;
+    private DateTimeOffset? _lastPrune;
 
     /// <summary>Cancels in-flight rotations and prefetches (service shutdown). Idempotent.</summary>
     public void Dispose() => _lifetime.Cancel();
@@ -99,25 +104,41 @@ public sealed class SlotService(
     private Task Detached(Func<CancellationToken, Task> work, CancellationToken ct) =>
         Detached(async t => { await work(t).ConfigureAwait(false); return true; }, ct);
 
+    /// <summary>
+    /// A poll. When the current photo is not due, this is the fast path: one slot row, one candidate row and the cache
+    /// entry of the current photo — no candidate scan, and no writes unless something changed (last_seen is refreshed
+    /// at most hourly). Otherwise the slot rotates.
+    /// </summary>
     private async Task<SlotView> CurrentCoreAsync(string slotId, int w, int h, int intervalMinutes, CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var ctx = NewContext();
-            store.PruneSlots(ctx.Now - StaleSlotAge);
-            var row = (store.GetSlot(slotId) ?? new SlotRow(slotId, intervalMinutes, w, h, null, false, null, null, ctx.Now))
-                with { IntervalMin = intervalMinutes, Width = w, Height = h, LastSeen = ctx.Now };
-            store.SaveSlot(row);
+            var now = time.GetUtcNow();
+            if (_lastPrune is not { } pruned || now - pruned >= Housekeeping)
+            {
+                store.PruneSlots(now - StaleSlotAge);
+                _lastPrune = now;
+            }
 
-            if (row.CurrentPhoto is long current && ctx.Eligible.ContainsKey(current)
-                && row.ShownSince is { } since && !Rotation.IsDue(since, ctx.Now, intervalMinutes, tz))
+            var stored = store.GetSlot(slotId);
+            var row = (stored ?? new SlotRow(slotId, intervalMinutes, w, h, null, false, null, null, now))
+                with { IntervalMin = intervalMinutes, Width = w, Height = h };
+            if (stored is null || row != stored || now - stored.LastSeen >= Housekeeping)
+            {
+                row = row with { LastSeen = now };
+                store.SaveSlot(row);
+            }
+
+            if (row.CurrentPhoto is long current && row.ShownSince is { } since && !Rotation.IsDue(since, now, intervalMinutes, tz)
+                && store.GetCandidate(current) is { } candidate && EligibilityRules.From(config()).IsEligible(candidate))
             {
                 if (row.Provisional)
                 {
                     // An offline pick: replace it as soon as a fetch succeeds, keeping the shown day.
-                    if (await TryReplaceAsync(row, ctx, upgrade: true, ct).ConfigureAwait(false) is { } upgraded) return upgraded;
-                    if (cache.TryGetAny(current) is { } any) return View(row, any, offline: true, ctx);
+                    if (await TryReplaceAsync(row, NewContext(), upgrade: true, ct).ConfigureAwait(false) is { } upgraded)
+                        return upgraded;
+                    if (cache.TryGetAny(current) is { } any) return View(row, any, offline: true, candidate.TakenDate);
                 }
                 else
                 {
@@ -125,12 +146,12 @@ public sealed class SlotService(
                     if (r is not null)
                     {
                         if (row.NextPhoto is null) RetryPrefetch(row);
-                        return View(row, r, offline, ctx);
+                        return View(row, r, offline, candidate.TakenDate);
                     }
                 }
                 // Not even a cached copy of the current photo: try to replace it.
             }
-            return await RotateAsync(row, ctx, ct).ConfigureAwait(false);
+            return await RotateAsync(row, NewContext(), ct).ConfigureAwait(false);
         }
         finally
         {
@@ -186,8 +207,33 @@ public sealed class SlotService(
     /// <summary>Clears all exclusions. Touches only the (thread-safe) store, so it does not take the gate.</summary>
     public int ResetExclusions() => store.ResetExclusions();
 
-    private sealed record Context(
+    /// <summary>Number of eligible photos (from the cached candidate list).</summary>
+    public int EligibleCount() => GetEligible().List.Count;
+
+    private sealed record EligibleSet(
+        long Generation,
         EligibilityRules Rules,
+        IReadOnlyList<EligibleCandidate> List,
+        Dictionary<long, EligibleCandidate> ById);
+
+    /// <summary>
+    /// The eligible candidates, rescanned only when the index generation or the rules changed. The generation is read
+    /// before scanning, so a change during the scan invalidates the result next time.
+    /// </summary>
+    private EligibleSet GetEligible()
+    {
+        var rules = EligibilityRules.From(config());
+        lock (_eligibleLock)
+        {
+            var generation = store.Generation;
+            if (_eligible is { } e && e.Generation == generation && e.Rules == rules) return e;
+            var list = store.GetCandidates().Where(rules.IsEligible).ToList();
+            return _eligible = new EligibleSet(generation, rules, list, list.ToDictionary(c => c.PhotoId));
+        }
+    }
+
+    private sealed record Context(
+        IReadOnlyList<EligibleCandidate> EligibleList,
         double POnThisDay,
         DateTimeOffset Now,
         DateOnly Today,
@@ -196,14 +242,13 @@ public sealed class SlotService(
 
     private Context NewContext()
     {
-        var cfg = config();
-        var rules = EligibilityRules.From(cfg);
+        var eligible = GetEligible();
         var now = time.GetUtcNow();
         var local = TimeZoneInfo.ConvertTime(now, tz);
         var midnight = local.Date;
         var startOfToday = new DateTimeOffset(midnight, tz.GetUtcOffset(midnight));
-        var eligible = store.GetCandidates().Where(rules.IsEligible).ToDictionary(c => c.PhotoId);
-        return new Context(rules, cfg.OnThisDayProbability, now, DateOnly.FromDateTime(midnight), startOfToday, eligible);
+        return new Context(eligible.List, config().OnThisDayProbability, now, DateOnly.FromDateTime(midnight), startOfToday,
+            eligible.ById);
     }
 
     /// <summary>
@@ -310,7 +355,7 @@ public sealed class SlotService(
         || (!store.IsExcluded(photoId) && store.GetItemIdForPhoto(photoId) is null);
 
     private PickResult? Pick(Context ctx, double pOnThisDay, IReadOnlySet<long> busy) =>
-        picker.Pick(ctx.Rules, pOnThisDay, ctx.Today, ctx.Now, ctx.StartOfToday, busy);
+        picker.Pick(ctx.EligibleList, pOnThisDay, ctx.Today, ctx.Now, ctx.StartOfToday, busy);
 
     private async Task<CachedRendition?> TryFetchAsync(long photoId, SlotRow row, HashSet<long> tried, CancellationToken ct)
     {
@@ -447,7 +492,12 @@ public sealed class SlotService(
     private SlotView View(SlotRow row, CachedRendition? r, bool offline, Context ctx)
     {
         var id = row.CurrentPhoto!.Value;
-        var taken = ctx.Eligible.TryGetValue(id, out var c) ? c.TakenDate : store.GetTakenDate(id);
+        return View(row, r, offline, ctx.Eligible.TryGetValue(id, out var c) ? c.TakenDate : store.GetTakenDate(id));
+    }
+
+    private static SlotView View(SlotRow row, CachedRendition? r, bool offline, DateOnly? taken)
+    {
+        var id = row.CurrentPhoto!.Value;
         return new SlotView(
             id,
             r is null ? null : string.Create(CultureInfo.InvariantCulture, $"/image/{id}?w={r.W}&h={r.H}"),

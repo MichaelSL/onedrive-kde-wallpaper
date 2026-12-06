@@ -283,7 +283,7 @@ public sealed class ImageTests : IDisposable
         cache.Put(2, 10, 10, bytes);
         _time.Advance(TimeSpan.FromMinutes(1));
         cache.Put(3, 10, 10, bytes);
-        _time.Advance(TimeSpan.FromMinutes(1));
+        _time.Advance(TimeSpan.FromHours(1)); // hits refresh last_access at most hourly
         Assert.NotNull(cache.TryGet(1, 10, 10));
 
         cache.Evict(new HashSet<long>());
@@ -317,7 +317,7 @@ public sealed class ImageTests : IDisposable
         cache.Put(1, 10, 10, new byte[10]);
         _time.Advance(TimeSpan.FromMinutes(1));
         cache.Put(1, 20, 20, new byte[10]);
-        _time.Advance(TimeSpan.FromMinutes(1));
+        _time.Advance(TimeSpan.FromHours(1)); // hits refresh last_access at most hourly
         cache.TryGet(1, 10, 10);
 
         Assert.Equal((10, 10), (cache.TryGetAny(1)!.W, cache.TryGetAny(1)!.H));
@@ -329,5 +329,21 @@ public sealed class ImageTests : IDisposable
     {
         _ = NewCache();
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(_dir) & (UnixFileMode)0x1FF);
+    }
+
+    [Fact]
+    public void TryGet_refreshes_last_access_at_most_hourly()
+    {
+        var cache = NewCache();
+        cache.Put(1, 10, 10, new byte[10]);
+        var put = _store.GetCacheEntryAccess("1_10x10.jpg");
+
+        _time.Advance(TimeSpan.FromMinutes(59));
+        Assert.NotNull(cache.TryGet(1, 10, 10));
+        Assert.Equal(put, _store.GetCacheEntryAccess("1_10x10.jpg"));
+
+        _time.Advance(TimeSpan.FromMinutes(1));
+        Assert.NotNull(cache.TryGet(1, 10, 10));
+        Assert.Equal(_time.GetUtcNow(), _store.GetCacheEntryAccess("1_10x10.jpg"));
     }
 }

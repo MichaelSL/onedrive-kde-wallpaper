@@ -14,6 +14,19 @@ public sealed class IndexStore : IDisposable
     private readonly Dictionary<string, SqliteCommand> _cached = [];
     private Batch? _batch;
     private SqliteTransaction? _tx;
+    private long _generation;
+    private long _candidateScans;
+
+    /// <summary>
+    /// Changes whenever the candidate set may have changed (items, paths, exclusions), so callers can cache the
+    /// result of <see cref="GetCandidates"/>.
+    /// </summary>
+    public long Generation => Interlocked.Read(ref _generation);
+
+    /// <summary>How many times <see cref="GetCandidates"/> ran (a full scan); for tests and diagnostics.</summary>
+    public long CandidateScans => Interlocked.Read(ref _candidateScans);
+
+    private void Bump() => Interlocked.Increment(ref _generation);
 
     public IndexStore(string dbPath)
     {
@@ -255,6 +268,7 @@ public sealed class IndexStore : IDisposable
                 ("$w", item.Width), ("$ht", item.Height), ("$x", item.TakenDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
                 ("$c", item.CreatedAt.ToString(Iso, CultureInfo.InvariantCulture)), ("$cam", item.HasCamera ? 1 : 0), ("$s", item.Size));
         });
+        Bump();
     }
 
     public void MarkDeleted(string id)
@@ -264,6 +278,7 @@ public sealed class IndexStore : IDisposable
             ExecCached("UPDATE items SET deleted = 1 WHERE id = $id", ("$id", id));
             ExecCached("UPDATE folders SET deleted = 1 WHERE id = $id", ("$id", id));
         });
+        Bump();
     }
 
     public void RebuildPaths()
@@ -300,6 +315,7 @@ public sealed class IndexStore : IDisposable
                 """);
             Exec("DROP TABLE temp.tree");
         });
+        Bump();
     }
 
     public void ResetIndex()
@@ -310,6 +326,7 @@ public sealed class IndexStore : IDisposable
             Exec("DELETE FROM folders");
             SetMeta("delta_link", null);
         });
+        Bump();
     }
 
     private const string RepresentativeFilter = """
@@ -317,24 +334,37 @@ public sealed class IndexStore : IDisposable
         AND i.id = (SELECT MIN(i2.id) FROM items i2 WHERE i2.photo_id = i.photo_id AND i2.deleted = 0 AND i2.rel_path IS NOT NULL)
         """;
 
+    private const string CandidateSelect = $"""
+        SELECT i.photo_id, i.id, i.rel_path, i.taken_date, i.width, i.height, i.has_camera FROM items i
+        WHERE {RepresentativeFilter} AND i.photo_id NOT IN (SELECT photo_id FROM exclusions)
+        """;
+
     public IReadOnlyList<EligibleCandidate> GetCandidates()
     {
         lock (_lock)
         {
-            var list = new List<EligibleCandidate>();
-            using var cmd = Cmd($"""
-                SELECT i.photo_id, i.id, i.rel_path, i.taken_date, i.width, i.height, i.has_camera FROM items i
-                WHERE {RepresentativeFilter} AND i.photo_id NOT IN (SELECT photo_id FROM exclusions)
-                ORDER BY i.photo_id
-                """, []);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-                list.Add(new EligibleCandidate(
-                    r.GetInt64(0), r.GetString(1), r.GetString(2),
-                    DateOnly.ParseExact(r.GetString(3), "yyyy-MM-dd", CultureInfo.InvariantCulture),
-                    r.IsDBNull(4) ? null : r.GetInt32(4), r.IsDBNull(5) ? null : r.GetInt32(5), r.GetInt64(6) != 0));
-            return list;
+            Interlocked.Increment(ref _candidateScans);
+            return ReadCandidates($"{CandidateSelect} ORDER BY i.photo_id");
         }
+    }
+
+    /// <summary>The photo's candidate row (as in <see cref="GetCandidates"/>), or null when it is not a candidate.</summary>
+    public EligibleCandidate? GetCandidate(long photoId)
+    {
+        lock (_lock) return ReadCandidates($"{CandidateSelect} AND i.photo_id = $p", ("$p", photoId)).FirstOrDefault();
+    }
+
+    private List<EligibleCandidate> ReadCandidates(string sql, params (string, object?)[] args)
+    {
+        var list = new List<EligibleCandidate>();
+        using var cmd = Cmd(sql, args);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(new EligibleCandidate(
+                r.GetInt64(0), r.GetString(1), r.GetString(2),
+                DateOnly.ParseExact(r.GetString(3), "yyyy-MM-dd", CultureInfo.InvariantCulture),
+                r.IsDBNull(4) ? null : r.GetInt32(4), r.IsDBNull(5) ? null : r.GetInt32(5), r.GetInt64(6) != 0));
+        return list;
     }
 
     /// <summary>Indexed = distinct photos with a live item under the root (excluded ones included); Excluded = exclusion rows.</summary>
@@ -353,6 +383,7 @@ public sealed class IndexStore : IDisposable
         lock (_lock)
             Exec("INSERT OR IGNORE INTO exclusions(photo_id, at) VALUES($p, $a)",
                 ("$p", photoId), ("$a", DateTimeOffset.UtcNow.ToString(Iso, CultureInfo.InvariantCulture)));
+        Bump();
     }
 
     public bool PhotoExists(long photoId)
@@ -370,7 +401,9 @@ public sealed class IndexStore : IDisposable
         lock (_lock)
         {
             using var cmd = Cmd("DELETE FROM exclusions", []);
-            return cmd.ExecuteNonQuery();
+            var n = cmd.ExecuteNonQuery();
+            Bump();
+            return n;
         }
     }
 
@@ -388,6 +421,15 @@ public sealed class IndexStore : IDisposable
                 ON CONFLICT(file) DO UPDATE SET photo_id = $p, bytes = $b, last_access = $a
                 """,
                 ("$f", file), ("$p", photoId), ("$b", bytes), ("$a", at.UtcDateTime.ToString(Iso, CultureInfo.InvariantCulture)));
+    }
+
+    /// <summary>Last access of the cache entry, or null when there is no row for the file.</summary>
+    public DateTimeOffset? GetCacheEntryAccess(string file)
+    {
+        lock (_lock)
+            return ScalarCached("SELECT last_access FROM cache_entries WHERE file = $f", ("$f", file)) is string s
+                ? ParseUtc(s)
+                : null;
     }
 
     public void TouchCacheEntry(string file, DateTimeOffset at)

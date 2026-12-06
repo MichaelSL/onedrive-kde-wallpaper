@@ -612,4 +612,58 @@ public sealed class SlotServiceTests : IDisposable
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(10)));
     }
+
+    [Fact]
+    public async Task Not_due_poll_does_not_scan_candidates_or_rewrite_the_slot()
+    {
+        var store = NewStore();
+        Seed(store, 5);
+        var h = New(store);
+        var first = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        // An index change invalidates the cached eligible list; a not-due poll must still not rescan.
+        store.Exclude(store.GetCandidates().First(c => c.PhotoId != first.PhotoId && c.PhotoId != store.GetSlot("a")!.NextPhoto).PhotoId);
+        var scans = store.CandidateScans;
+        var seen = store.GetSlot("a")!.LastSeen;
+
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromMinutes(1));
+            Assert.Equal(first.PhotoId, (await Current(h, "a")).PhotoId);
+        }
+
+        Assert.Equal(scans, store.CandidateScans);
+        Assert.Equal(seen, store.GetSlot("a")!.LastSeen); // last_seen is refreshed at most hourly
+
+        _time.Advance(TimeSpan.FromHours(1));
+        Assert.Equal(first.PhotoId, (await Current(h, "a")).PhotoId);
+        Assert.Equal(_time.GetUtcNow(), store.GetSlot("a")!.LastSeen);
+        Assert.Equal(scans, store.CandidateScans);
+    }
+
+    [Fact]
+    public async Task Eligible_list_is_cached_until_the_index_generation_changes()
+    {
+        var store = NewStore();
+        Seed(store, 5);
+        var h = New(store);
+        await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        var scans = store.CandidateScans;
+
+        _time.Advance(TimeSpan.FromDays(1));
+        var rotated = await Current(h, "a"); // a rotation (with its picks) reuses the cached list
+        await h.Svc.PendingPrefetch;
+        Assert.Equal(5, h.Svc.EligibleCount());
+        Assert.Equal(scans, store.CandidateScans);
+
+        var other = store.GetCandidates().First(c => c.PhotoId != rotated.PhotoId && c.PhotoId != store.GetSlot("a")!.NextPhoto).PhotoId;
+        scans = store.CandidateScans;
+        store.Exclude(other);
+
+        Assert.Equal(4, h.Svc.EligibleCount());
+        Assert.Equal(scans + 1, store.CandidateScans);
+        Assert.Equal(4, h.Svc.EligibleCount());
+        Assert.Equal(scans + 1, store.CandidateScans);
+    }
 }

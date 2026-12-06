@@ -10,9 +10,13 @@ public sealed class Picker(IndexStore store, IRandomSource rng)
 {
     /// <summary>Picks a photo; records nothing (callers call RecordShown). Only side effect: may start a new bag epoch.</summary>
     public PickResult? Pick(EligibilityRules rules, double pOnThisDay, DateOnly today, DateTimeOffset now,
+        DateTimeOffset startOfToday, IReadOnlySet<long> busy) =>
+        Pick(store.GetCandidates().Where(rules.IsEligible).ToList(), pOnThisDay, today, now, startOfToday, busy);
+
+    /// <summary>As above, from an already filtered list of eligible candidates (callers cache it).</summary>
+    public PickResult? Pick(IReadOnlyList<EligibleCandidate> eligible, double pOnThisDay, DateOnly today, DateTimeOffset now,
         DateTimeOffset startOfToday, IReadOnlySet<long> busy)
     {
-        var eligible = store.GetCandidates().Where(rules.IsEligible).ToList();
         if (eligible.Count == 0) return null;
 
         if (rng.NextDouble() < pOnThisDay)

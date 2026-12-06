@@ -17,6 +17,9 @@ public sealed class ImageCache
 
     private static readonly TimeSpan StaleTemp = TimeSpan.FromHours(1);
 
+    /// <summary>LRU resolution: a hit refreshes last_access at most this often, so polls do not write every time.</summary>
+    private static readonly TimeSpan TouchInterval = TimeSpan.FromHours(1);
+
     private readonly string _dir;
     private readonly IndexStore _store;
     private readonly long _cap;
@@ -57,8 +60,9 @@ public sealed class ImageCache
         {
             var name = FileName(photoId, w, h);
             var path = System.IO.Path.Combine(_dir, name);
-            if (!File.Exists(path) || !_store.GetCacheEntries().Any(e => e.File == name)) return null;
-            _store.TouchCacheEntry(name, _time.GetUtcNow());
+            if (_store.GetCacheEntryAccess(name) is not { } lastAccess || !File.Exists(path)) return null;
+            var now = _time.GetUtcNow();
+            if (now - lastAccess >= TouchInterval) _store.TouchCacheEntry(name, now);
             return path;
         }
     }

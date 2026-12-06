@@ -426,4 +426,43 @@ public sealed class IndexStoreTests
             Directory.Delete(dir, true);
         }
     }
+
+    [Fact]
+    public void Generation_changes_on_every_candidate_affecting_write()
+    {
+        using var s = NewStore();
+        var g = s.Generation;
+        void Changed(Action write)
+        {
+            write();
+            Assert.True(s.Generation > g);
+            g = s.Generation;
+        }
+
+        Changed(() => s.UpsertItem(Item("i1", "root")));
+        Changed(s.RebuildPaths);
+        Changed(() => s.Exclude(1));
+        Changed(() => s.ResetExclusions());
+        Changed(() => s.MarkDeleted("i1"));
+        Changed(s.ResetIndex);
+        s.SaveSlot(new SlotRow("a", 1440, 1, 1, null, false, null, null, Created));
+        Assert.Equal(g, s.Generation);
+    }
+
+    [Fact]
+    public void GetCandidate_returns_the_single_candidate_row()
+    {
+        using var s = NewStore();
+        s.UpsertItem(Item("i1", "root"));
+        s.UpsertItem(Item("i2", "root", "b.jpg", "h2"));
+        s.RebuildPaths();
+        var all = s.GetCandidates();
+        var scans = s.CandidateScans;
+
+        Assert.Equal(all[1], s.GetCandidate(all[1].PhotoId));
+        Assert.Null(s.GetCandidate(999));
+        s.Exclude(all[0].PhotoId);
+        Assert.Null(s.GetCandidate(all[0].PhotoId));
+        Assert.Equal(scans, s.CandidateScans);
+    }
 }

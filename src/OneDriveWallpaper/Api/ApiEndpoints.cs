@@ -3,7 +3,6 @@ using System.Globalization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using OneDriveWallpaper.Images;
-using OneDriveWallpaper.Picking;
 using OneDriveWallpaper.Slots;
 
 namespace OneDriveWallpaper.Api;
@@ -55,11 +54,10 @@ internal static class ApiEndpoints
             return next(ctx);
         });
 
-        app.MapGet("/status", (ServiceDeps d, IndexerWorker worker) =>
+        app.MapGet("/status", (ServiceDeps d, IndexerWorker worker, SlotService slotService) =>
         {
             var (indexed, excluded) = d.Store.GetCounts();
-            var rules = EligibilityRules.From(d.Config);
-            var eligible = d.Store.GetCandidates().Count(rules.IsEligible);
+            var eligible = slotService.EligibleCount();
             var slots = d.Store.GetSlots().Select(s => new SlotStatus(s.Id, s.CurrentPhoto, s.LastSeen)).ToList();
             return new StatusResponse(VersionInfo.Display, d.Tokens.State.ToString(), d.Config.RootPath, worker.IsIndexing,
                 indexed, eligible, excluded, worker.LastSync, worker.LastError, slots);
