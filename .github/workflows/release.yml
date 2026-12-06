@@ -40,12 +40,13 @@ jobs:
         run: |
           name="onedrive-wallpaper-${PADDED}-linux-x64"
           stage="dist/$name"
-          mkdir -p "$stage/bin" "$stage/packaging"
+          mkdir -p "$stage/bin" "$stage/packaging" "$stage/scripts"
           cp out/bin/onedrive-wallpaper "$stage/bin/"
           cp -r plugin "$stage/plugin"
           jq --arg v "$NUMERIC" '.KPlugin.Version = $v' plugin/metadata.json > "$stage/plugin/metadata.json"
           cp packaging/onedrive-wallpaper.service "$stage/packaging/"
           cp install.sh uninstall.sh LICENSE README.md "$stage/"
+          install -m 755 scripts/create-azure-app.sh "$stage/scripts/"
           tar -czf "dist/$name.tar.gz" -C dist "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       - name: Create GitHub release

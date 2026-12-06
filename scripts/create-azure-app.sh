@@ -9,7 +9,6 @@ set -euo pipefail
 GRAPH_APP_ID=00000003-0000-0000-c000-000000000000
 REDIRECT_URI=https://login.microsoftonline.com/common/oauth2/nativeclient
 SCOPES=(Files.Read offline_access)
-JQ="${JQ:-jq}"
 
 usage() {
     cat <<EOF
@@ -17,7 +16,8 @@ Usage: $(basename -- "$0") [options]
 
 Creates the Azure app registration for onedrive-wallpaper in the Microsoft Entra tenant you are
 signed in to with the Azure CLI, and prints its Application (client) ID. Running it again reuses
-the registration with the same display name and brings its settings up to date.
+the registration with the same display name and brings its settings up to date; its public-client
+(mobile & desktop) redirect URIs are replaced by the native-client URI.
 
 Options:
   --name NAME      Display name (default: "OneDrive Photos Wallpaper (<hostname>)")
@@ -130,35 +130,57 @@ write_client_id() {
     else
         chmod 700 "$dir" 2> /dev/null || true
     fi
+    # Both back-ends accept: no file, or an empty/whitespace-only file (both treated as {}), or a
+    # file holding exactly one JSON object. Anything else (invalid JSON, null, an array, several
+    # documents) is an error and the file is left untouched.
+    local tool="${CREATE_AZURE_APP_JSON_TOOL:-}"
+    if [ -z "$tool" ]; then
+        if command -v jq > /dev/null; then
+            tool=jq
+        elif command -v python3 > /dev/null; then
+            tool=python3
+        else
+            die "--write-config needs jq or python3"
+        fi
+    fi
+    if [ -e "$file" ] && ! grep -q '[^[:space:]]' "$file"; then
+        echo "Note: $file is empty; treating it as {}."
+    fi
+    local invalid="$file is not a single JSON object; fix or remove it, then run again"
     tmp="$(umask 077 && mktemp "$dir/.config.json.XXXXXX")"
     trap 'rm -f -- "$tmp"' EXIT
-    if command -v "$JQ" > /dev/null; then
-        # shellcheck disable=SC2016 # $id is a jq variable
-        if [ -e "$file" ]; then
-            "$JQ" --arg id "$app_id" '.clientId = $id' "$file" > "$tmp" \
-                || die "$file is not a valid JSON object; fix or remove it, then run again"
-        else
-            "$JQ" -n --arg id "$app_id" '{clientId: $id}' > "$tmp"
-        fi
-    else
-        command -v python3 > /dev/null || die "--write-config needs jq or python3"
-        python3 -I -c '
+    case "$tool" in
+        jq)
+            local input=/dev/null
+            [ ! -e "$file" ] || input="$file"
+            # shellcheck disable=SC2016 # $id is a jq variable
+            jq --slurp --arg id "$app_id" '
+                if length == 0 then {clientId: $id}
+                elif length == 1 and (.[0] | type) == "object" then .[0] + {clientId: $id}
+                else error("not a single JSON object") end' "$input" > "$tmp" 2> /dev/null \
+                || die "$invalid"
+            ;;
+        python3)
+            python3 -I -c '
 import json, os, sys
 path, app_id = sys.argv[1], sys.argv[2]
-config = {}
+text = ""
 if os.path.exists(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            config = json.load(f)
-    except ValueError:
-        config = None
-    if not isinstance(config, dict):
-        sys.exit(1)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+try:
+    config = json.loads(text) if text.strip() else {}
+except ValueError:
+    sys.exit(1)
+if not isinstance(config, dict):
+    sys.exit(1)
 config["clientId"] = app_id
 json.dump(config, sys.stdout, indent=2)
 print()
-' "$file" "$app_id" > "$tmp" || die "$file is not a valid JSON object; fix or remove it, then run again"
-    fi
+' "$file" "$app_id" > "$tmp" || die "$invalid"
+            ;;
+        *) die "CREATE_AZURE_APP_JSON_TOOL must be jq or python3" ;;
+    esac
     chmod 600 "$tmp"
     mv -f "$tmp" "$file"
     trap - EXIT

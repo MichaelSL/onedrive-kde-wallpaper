@@ -156,12 +156,36 @@ check_write_config() {
         "$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["rootPath"], d["port"], d["clientId"], sep="|")' "$file")"
     expect_eq "$label: file mode 600" 600 "$(stat -c %a "$file")"
 }
-if command -v jq > /dev/null; then
-    check_write_config "write-config (jq)"
-else
-    echo "skip - write-config (jq): jq not installed"
-fi
-JQ=/nonexistent/jq check_write_config "write-config (python3)"
+# Content that is not a single JSON object must fail and leave the file as it was.
+check_rejects() {
+    local label="$1" content="$2"
+    printf '%s' "$content" > "$TMP/config/onedrive-wallpaper/config.json"
+    run --name "Test App" --write-config
+    expect_eq "$label: fails" 1 "$status"
+    expect_eq "$label: left unchanged" "$content" "$(cat "$TMP/config/onedrive-wallpaper/config.json")"
+}
+
+for tool in jq python3; do
+    if ! command -v "$tool" > /dev/null; then
+        echo "skip - write-config ($tool): not installed"
+        continue
+    fi
+    export CREATE_AZURE_APP_JSON_TOOL="$tool"
+    check_write_config "write-config ($tool)"
+
+    : > "$TMP/config/onedrive-wallpaper/config.json"
+    run --name "Test App" --write-config
+    expect_eq "write-config ($tool) empty file: succeeds" 0 "$status"
+    expect_contains "write-config ($tool) empty file: notes it" "$out" "is empty; treating it as {}"
+    expect_eq "write-config ($tool) empty file: content" "$NEW_APP_ID" \
+        "$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["clientId"] if list(d) == ["clientId"] else d)' "$TMP/config/onedrive-wallpaper/config.json")"
+
+    check_rejects "write-config ($tool) null" "null"
+    check_rejects "write-config ($tool) array" '[{"a": 1}]'
+    check_rejects "write-config ($tool) two objects" '{"a": 1} {"b": 2}'
+    check_rejects "write-config ($tool) invalid JSON" "not json"
+    unset CREATE_AZURE_APP_JSON_TOOL
+done
 
 rm -rf "$TMP/config"
 run --name "Test App" --write-config
@@ -171,10 +195,6 @@ expect_eq "write-config new file: file mode 600" 600 "$(stat -c %a "$TMP/config/
 expect_eq "write-config new file: content" "$NEW_APP_ID" \
     "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["clientId"])' "$TMP/config/onedrive-wallpaper/config.json")"
 
-printf 'not json' > "$TMP/config/onedrive-wallpaper/config.json"
-run --name "Test App" --write-config
-expect_eq "write-config invalid file: fails" 1 "$status"
-expect_eq "write-config invalid file: left unchanged" "not json" "$(cat "$TMP/config/onedrive-wallpaper/config.json")"
 
 # --- delete ----------------------------------------------------------------------------------------
 STUB_APPS="$OLD_APP_ID" run --delete --yes --name "Test App"

@@ -20,7 +20,7 @@ An app registration has to live in a Microsoft Entra tenant (directory), even th
 
 ### Quick setup (Azure CLI)
 
-With the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) installed, from a clone of this repository:
+With the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) installed, run the script from the extracted release archive or a clone of this repository:
 
 ```sh
 az login --allow-no-subscriptions      # --allow-no-subscriptions: the tenant needs no Azure subscription
@@ -28,7 +28,9 @@ scripts/create-azure-app.sh --write-config
 onedrive-wallpaper login               # signs in and asks for the photo folder
 ```
 
-The script creates the registration "OneDrive Photos Wallpaper (<hostname>)", adds the permissions (looking their ids up from Microsoft Graph), prints the **Application (client) ID**, and with `--write-config` stores it as `clientId` in `config.json` (other keys are kept). Running it again reuses the registration with that name and brings its settings up to date. Other options: `--name <display name>`, `--dry-run` (print the `az` commands without running them; needs no sign-in), `--delete` (remove the registration, asks first; `--yes` skips the question), `--help`.
+The script creates the registration "OneDrive Photos Wallpaper (<hostname>)", adds the permissions (looking their ids up from Microsoft Graph), prints the **Application (client) ID**, and with `--write-config` stores it as `clientId` in `config.json` (other keys are kept). Running it again reuses the registration with that name and brings its settings up to date (its public-client redirect URIs are replaced by the native-client URI). Other options: `--name <display name>`, `--dry-run` (print the `az` commands without running them; needs no sign-in), `--delete` (remove the registration, asks first; `--yes` skips the question), `--help`.
+
+If `az ad app create` is refused as not authorized because you signed in to the CLI with the personal Microsoft account that owns the tenant, use the Manual setup below, or create a user `you@<tenant>.onmicrosoft.com` in the tenant (**Entra ID** → **Users** → **New user**), give it a role that may register apps (for example **Application Developer**), and `az login --allow-no-subscriptions` as that user.
 
 ### Manual setup (Entra admin center)
 
