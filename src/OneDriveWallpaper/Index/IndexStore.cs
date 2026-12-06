@@ -177,9 +177,18 @@ public sealed class IndexStore : IDisposable
                 id TEXT PRIMARY KEY, interval_min INTEGER, width INTEGER, height INTEGER, current_photo INTEGER,
                 current_on_this_day INTEGER NOT NULL DEFAULT 0, shown_since TEXT, next_photo INTEGER, last_seen TEXT);
             CREATE TABLE IF NOT EXISTS cache_entries(file TEXT PRIMARY KEY, photo_id INTEGER, bytes INTEGER NOT NULL, last_access TEXT NOT NULL);
-            PRAGMA user_version = 1;
             """);
+        // Version 1 is the schema above; later versions are applied as migrations so existing databases upgrade in place.
+        var version = Convert.ToInt32(Scalar("PRAGMA user_version"), CultureInfo.InvariantCulture);
+        if (version < 2)
+        {
+            // An offline (cache-fallback) pick is provisional: the next poll that can fetch replaces it.
+            Exec("ALTER TABLE slots ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0");
+        }
+        Exec(string.Create(CultureInfo.InvariantCulture, $"PRAGMA user_version = {SchemaVersion}"));
     }
+
+    public const int SchemaVersion = 2;
 
     private void Exec(string sql, params (string, object?)[] args)
     {
@@ -459,7 +468,8 @@ public sealed class IndexStore : IDisposable
                 : null;
     }
 
-    private const string SlotColumns = "id, interval_min, width, height, current_photo, current_on_this_day, shown_since, next_photo, last_seen";
+    private const string SlotColumns =
+        "id, interval_min, width, height, current_photo, current_on_this_day, shown_since, next_photo, last_seen, provisional";
 
     public SlotRow? GetSlot(string id)
     {
@@ -475,14 +485,14 @@ public sealed class IndexStore : IDisposable
     {
         lock (_lock)
             ExecCached("""
-                INSERT INTO slots(id, interval_min, width, height, current_photo, current_on_this_day, shown_since, next_photo, last_seen)
-                VALUES($id, $i, $w, $h, $c, $o, $s, $n, $l)
+                INSERT INTO slots(id, interval_min, width, height, current_photo, current_on_this_day, shown_since, next_photo, last_seen, provisional)
+                VALUES($id, $i, $w, $h, $c, $o, $s, $n, $l, $pv)
                 ON CONFLICT(id) DO UPDATE SET interval_min = $i, width = $w, height = $h, current_photo = $c,
-                    current_on_this_day = $o, shown_since = $s, next_photo = $n, last_seen = $l
+                    current_on_this_day = $o, shown_since = $s, next_photo = $n, last_seen = $l, provisional = $pv
                 """,
                 ("$id", row.Id), ("$i", row.IntervalMin), ("$w", row.Width), ("$h", row.Height), ("$c", row.CurrentPhoto),
                 ("$o", row.CurrentOnThisDay ? 1 : 0), ("$s", row.ShownSince is { } s ? Utc(s) : null), ("$n", row.NextPhoto),
-                ("$l", Utc(row.LastSeen)));
+                ("$l", Utc(row.LastSeen)), ("$pv", row.Provisional ? 1 : 0));
     }
 
     /// <summary>Deletes slots last seen strictly before <paramref name="seenBefore"/>; returns how many.</summary>
@@ -508,7 +518,8 @@ public sealed class IndexStore : IDisposable
             list.Add(new SlotRow(
                 r.GetString(0), r.IsDBNull(1) ? 0 : r.GetInt32(1), r.IsDBNull(2) ? 0 : r.GetInt32(2), r.IsDBNull(3) ? 0 : r.GetInt32(3),
                 r.IsDBNull(4) ? null : r.GetInt64(4), r.GetInt64(5) != 0, r.IsDBNull(6) ? null : ParseUtc(r.GetString(6)),
-                r.IsDBNull(7) ? null : r.GetInt64(7), r.IsDBNull(8) ? DateTimeOffset.MinValue : ParseUtc(r.GetString(8))));
+                r.IsDBNull(7) ? null : r.GetInt64(7), r.IsDBNull(8) ? DateTimeOffset.MinValue : ParseUtc(r.GetString(8)),
+                r.GetInt64(9) != 0));
         return list;
     }
 

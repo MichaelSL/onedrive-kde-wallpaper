@@ -28,11 +28,14 @@ public sealed class SlotService(
 {
     private const int MaxRetryPicks = 5;
     private static readonly TimeSpan StaleSlotAge = TimeSpan.FromDays(7);
+    private static readonly TimeSpan RecentlyShown = TimeSpan.FromDays(30);
+    private static readonly TimeSpan PrefetchRetryInterval = TimeSpan.FromMinutes(1);
 
     private readonly ILogger _log = log ?? NullLogger<SlotService>.Instance;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _prefetchLock = new();
     private readonly HashSet<Task> _prefetches = [];
+    private readonly Dictionary<string, (Task Task, DateTimeOffset StartedAt)> _prefetchBySlot = [];
 
     /// <summary>Set by the host; reports whether an index sync is running (for the "indexing" state).</summary>
     public Func<bool> IsIndexing { get; set; } = () => false;
@@ -57,8 +60,21 @@ public sealed class SlotService(
             if (row.CurrentPhoto is long current && ctx.Eligible.ContainsKey(current)
                 && row.ShownSince is { } since && !Rotation.IsDue(since, ctx.Now, intervalMinutes, tz))
             {
-                var (r, offline) = await RenditionOfCurrentAsync(row, ct).ConfigureAwait(false);
-                if (r is not null) return View(row, r, offline, ctx);
+                if (row.Provisional)
+                {
+                    // An offline pick: replace it as soon as a fetch succeeds, keeping the shown day.
+                    if (await TryReplaceAsync(row, ctx, upgrade: true, ct).ConfigureAwait(false) is { } upgraded) return upgraded;
+                    if (cache.TryGetAny(current) is { } any) return View(row, any, offline: true, ctx);
+                }
+                else
+                {
+                    var (r, offline) = await RenditionOfCurrentAsync(row, ct).ConfigureAwait(false);
+                    if (r is not null)
+                    {
+                        if (row.NextPhoto is null) RetryPrefetch(row);
+                        return View(row, r, offline, ctx);
+                    }
+                }
                 // Not even a cached copy of the current photo: try to replace it.
             }
             return await RotateAsync(row, ctx, ct).ConfigureAwait(false);
@@ -145,54 +161,74 @@ public sealed class SlotService(
     /// </summary>
     private async Task<SlotView> RotateAsync(SlotRow row, Context ctx, CancellationToken ct)
     {
-        var chosen = await ChooseAsync(row, ctx, ct).ConfigureAwait(false);
-        if (chosen is null)
+        if (await TryReplaceAsync(row, ctx, upgrade: false, ct).ConfigureAwait(false) is { } view) return view;
+
+        if (row.CurrentPhoto is not long current) return Empty(ctx);
+        if (!MayKeep(current, ctx))
         {
-            if (row.CurrentPhoto is not long current) return Empty(ctx);
-            if (!MayKeep(current, ctx))
-            {
-                // Never keep showing a photo the user excluded or that the rules now reject.
-                store.SaveSlot(row with { CurrentPhoto = null, CurrentOnThisDay = false, ShownSince = null, NextPhoto = null });
-                cache.Evict(Pinned());
-                return Empty(ctx);
-            }
-            var (r, offline) = await RenditionOfCurrentAsync(row, ct).ConfigureAwait(false);
-            return View(row, r, offline, ctx);
+            // Never keep showing a photo the user excluded or that the rules now reject.
+            store.SaveSlot(row with { CurrentPhoto = null, CurrentOnThisDay = false, ShownSince = null, NextPhoto = null, Provisional = false });
+            cache.Evict(Pinned());
+            return Empty(ctx);
         }
+        var (r, offline) = await RenditionOfCurrentAsync(row, ct).ConfigureAwait(false);
+        return View(row, r, offline, ctx);
+    }
+
+    /// <summary>
+    /// Picks, fetches and records a replacement; null (slot untouched) when nothing could be fetched. An upgrade
+    /// replaces a provisional offline pick: it never falls back to the cache, tries a single candidate (so an offline
+    /// poll costs one request) and keeps <c>ShownSince</c>, so the calendar-aligned rotation is not pushed back.
+    /// </summary>
+    private async Task<SlotView?> TryReplaceAsync(SlotRow row, Context ctx, bool upgrade, CancellationToken ct)
+    {
+        var tried = new HashSet<long>();
+        var chosen = await ChooseAsync(row, ctx, tried, upgrade, ct).ConfigureAwait(false);
+        if (chosen is null) return null;
 
         var (rendition, onThisDay, isOffline) = chosen.Value;
         store.RecordShown(rendition.PhotoId, row.Id, ctx.Now);
+        // A prefetched next photo that this rotation neither used nor failed on stays for the next rotation.
+        var keepNext = row.NextPhoto is long n && n != rendition.PhotoId && !tried.Contains(n) && ctx.Eligible.ContainsKey(n);
         var updated = row with
         {
             CurrentPhoto = rendition.PhotoId,
             CurrentOnThisDay = onThisDay,
-            ShownSince = ctx.Now,
-            NextPhoto = null,
+            ShownSince = upgrade ? row.ShownSince : ctx.Now,
+            NextPhoto = keepNext ? row.NextPhoto : null,
+            Provisional = isOffline,
         };
         store.SaveSlot(updated);
-        if (!isOffline) StartPrefetch(updated.Id, rendition.PhotoId);
+        if (!isOffline && updated.NextPhoto is null) StartPrefetch(updated.Id, rendition.PhotoId);
         cache.Evict(Pinned());
         return View(updated, rendition, isOffline, ctx);
     }
 
     /// <summary>
-    /// Picks and fetches a replacement. The picker's on-this-day result wins; otherwise the prefetched next photo is
-    /// used when still eligible and free; then the picker's random pick and up to five further distinct picks; then a
-    /// random eligible photo that is already cached at any size (offline fallback).
+    /// Picks and fetches a replacement, in order: the picker's on-this-day pick; the prefetched next photo (when still
+    /// eligible and free); the picker's random pick and up to five further distinct picks; then (offline fallback) a
+    /// cached eligible photo, preferring ones not shown in the current bag epoch or the last 30 days.
     /// </summary>
-    private async Task<(CachedRendition Rendition, bool OnThisDay, bool Offline)?> ChooseAsync(SlotRow row, Context ctx, CancellationToken ct)
+    private async Task<(CachedRendition Rendition, bool OnThisDay, bool Offline)?> ChooseAsync(
+        SlotRow row, Context ctx, HashSet<long> tried, bool upgrade, CancellationToken ct)
     {
         var busy = BusyFor(row);
-        var tried = new HashSet<long>();
 
         var first = Pick(ctx, ctx.POnThisDay, busy);
-        if (first is null or { IsOnThisDay: false }
-            && row.NextPhoto is long next && ctx.Eligible.ContainsKey(next) && !busy.Contains(next)
+        if (first is { IsOnThisDay: true })
+        {
+            if (await TryFetchAsync(first.PhotoId, row, tried, ct).ConfigureAwait(false) is { } otd) return (otd, true, false);
+            if (upgrade) return null;
+        }
+
+        if (row.NextPhoto is long next && ctx.Eligible.ContainsKey(next) && !busy.Contains(next)
             && await TryFetchAsync(next, row, tried, ct).ConfigureAwait(false) is { } prefetched)
             return (prefetched, false, false);
+        if (upgrade && tried.Count > 0) return null;
 
         if (first is not null && await TryFetchAsync(first.PhotoId, row, tried, ct).ConfigureAwait(false) is { } r0)
             return (r0, first.IsOnThisDay, false);
+        if (upgrade) return null;
 
         for (var i = 0; i < MaxRetryPicks; i++)
         {
@@ -207,7 +243,11 @@ public sealed class SlotService(
             .GroupBy(c => c.PhotoId)
             .ToList();
         if (cached.Count == 0) return null;
-        return (cached[Random.Shared.Next(cached.Count)].First(), false, true);
+        var recent = new HashSet<long>(store.GetShownInEpoch());
+        recent.UnionWith(store.GetShownSince(ctx.Now - RecentlyShown));
+        var fresh = cached.Where(g => !recent.Contains(g.Key)).ToList();
+        var pool = fresh.Count > 0 ? fresh : cached;
+        return (pool[Random.Shared.Next(pool.Count)].First(), false, true);
     }
 
     /// <summary>
@@ -275,9 +315,27 @@ public sealed class SlotService(
     private void StartPrefetch(string slotId, long current)
     {
         var task = Task.Run(() => PrefetchAsync(slotId, current));
-        lock (_prefetchLock) _prefetches.Add(task);
+        lock (_prefetchLock)
+        {
+            _prefetches.Add(task);
+            _prefetchBySlot[slotId] = (task, time.GetUtcNow());
+        }
         task.ContinueWith(t => { lock (_prefetchLock) _prefetches.Remove(t); }, CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// A poll found no prefetched next photo (the last prefetch failed or was discarded): start another, unless one is
+    /// still running for the slot or the last one started less than a minute ago.
+    /// </summary>
+    private void RetryPrefetch(SlotRow row)
+    {
+        lock (_prefetchLock)
+        {
+            if (_prefetchBySlot.TryGetValue(row.Id, out var last)
+                && (!last.Task.IsCompleted || time.GetUtcNow() - last.StartedAt < PrefetchRetryInterval)) return;
+        }
+        StartPrefetch(row.Id, row.CurrentPhoto!.Value);
     }
 
     /// <summary>

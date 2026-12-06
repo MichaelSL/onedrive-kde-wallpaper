@@ -387,4 +387,43 @@ public sealed class IndexStoreTests
         Assert.Equal(3, c.Count);
         Assert.All(c, x => Assert.Equal(new DateOnly(2020, 5, 6), x.TakenDate));
     }
+
+    [Fact]
+    public void Version_1_database_is_migrated_and_keeps_slots()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "odw-mig-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var db = Path.Combine(dir, "index.db");
+        try
+        {
+            using (var c = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db};Pooling=False"))
+            {
+                c.Open();
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE slots(
+                        id TEXT PRIMARY KEY, interval_min INTEGER, width INTEGER, height INTEGER, current_photo INTEGER,
+                        current_on_this_day INTEGER NOT NULL DEFAULT 0, shown_since TEXT, next_photo INTEGER, last_seen TEXT);
+                    INSERT INTO slots VALUES('a', 1440, 320, 240, 7, 0, '2026-12-05T11:00:00.0000000Z', NULL, '2026-12-05T11:00:00.0000000Z');
+                    PRAGMA user_version = 1;
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            using (var s = new IndexStore(db))
+            {
+                var row = s.GetSlot("a")!;
+                Assert.Equal(7, row.CurrentPhoto);
+                Assert.False(row.Provisional);
+                s.SaveSlot(row with { Provisional = true });
+            }
+
+            using (var s = new IndexStore(db)) // reopening an already-migrated database is a no-op
+                Assert.True(s.GetSlot("a")!.Provisional);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
 }

@@ -21,7 +21,7 @@ public sealed class SlotServiceTests : IDisposable
     private readonly FakeGraphClient _graph = new();
     // 12:00 in Berlin.
     private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 12, 5, 11, 0, 0, TimeSpan.Zero));
-    private readonly AppConfig _config = new();
+    private AppConfig _config = new();
     private readonly List<IndexStore> _stores = [];
 
     public void Dispose()
@@ -465,6 +465,109 @@ public sealed class SlotServiceTests : IDisposable
         await h.Svc.NextAllAsync(CancellationToken.None);
         Assert.NotEqual(a2.PhotoId, store.GetSlot("a")!.CurrentPhoto);
         Assert.NotEqual(b.PhotoId, store.GetSlot("b")!.CurrentPhoto);
+        await h.Svc.PendingPrefetch;
+    }
+
+    [Fact]
+    public async Task Offline_pick_is_provisional_and_upgraded_on_next_online_poll()
+    {
+        var store = NewStore();
+        Seed(store, 3);
+        var h = New(store);
+        Assert.NotNull(await h.Fetcher.EnsureAsync(2, 640, 480, CancellationToken.None));
+        _graph.Offline = true;
+
+        var offline = await Current(h, "a"); // woke up offline: only the cached photo can be shown
+        Assert.Equal(2, offline.PhotoId);
+        Assert.Equal("offline", offline.State);
+        var slot = store.GetSlot("a")!;
+        Assert.True(slot.Provisional);
+        var shownSince = slot.ShownSince;
+        await h.Svc.PendingPrefetch;
+
+        _graph.Offline = false;
+        _time.Advance(TimeSpan.FromMinutes(1)); // same day, not due
+        var online = await Current(h, "a");
+
+        Assert.NotEqual(2, online.PhotoId);
+        Assert.Equal("ok", online.State);
+        slot = store.GetSlot("a")!;
+        Assert.False(slot.Provisional);
+        Assert.Equal(shownSince, slot.ShownSince); // the upgrade keeps the shown day: next rotation still at midnight
+        var upgraded = online.PhotoId;
+        await h.Svc.PendingPrefetch;
+
+        _time.Advance(TimeSpan.FromHours(2));
+        Assert.Equal(upgraded, (await Current(h, "a")).PhotoId);
+        await h.Svc.PendingPrefetch;
+    }
+
+    [Fact]
+    public async Task Failed_prefetch_is_retried_on_a_later_poll()
+    {
+        var store = NewStore();
+        Seed(store, 3);
+        _graph.Thumbnails.Remove("i2"); // the prefetch picks photo 2, which cannot be fetched yet
+        var h = New(store);
+        var first = await Current(h, "a");
+        Assert.Equal(1, first.PhotoId);
+        await h.Svc.PendingPrefetch;
+        Assert.Null(store.GetSlot("a")!.NextPhoto);
+
+        _graph.Thumbnails["i2"] = Thumb;
+        _time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(1, (await Current(h, "a")).PhotoId);
+        await h.Svc.PendingPrefetch;
+
+        Assert.NotNull(store.GetSlot("a")!.NextPhoto);
+    }
+
+    [Fact]
+    public async Task On_this_day_fetch_failure_falls_back_to_prefetched_next()
+    {
+        var store = NewStore();
+        Seed(store, 3);
+        // Photo 4 was taken on today's date in a past year but cannot be fetched.
+        store.UpsertItem(new DriveItemRecord("i4", "root", "p4.jpg", "h4", "image/jpeg", 4000, 3000,
+            new DateOnly(2016, 12, 6), new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero), true, 1000));
+        store.RebuildPaths();
+        _config = _config with { OnThisDayProbability = 0 };
+        // Draws: rotation 1 -> photo 1, prefetch -> photo 2, on-this-day pick -> photo 4, any further random pick -> index 1.
+        var h = New(store, rng: new FixedRandom(0.99, 0, 0, 0, 1, 1, 1));
+        Assert.Equal(1, (await Current(h, "a")).PhotoId);
+        await h.Svc.PendingPrefetch;
+        Assert.Equal(2, store.GetSlot("a")!.NextPhoto);
+        var thumbs = _graph.ThumbnailCalls;
+
+        _config = _config with { OnThisDayProbability = 1 };
+        _time.Advance(TimeSpan.FromDays(1)); // 6 December
+
+        var v = await Current(h, "a");
+
+        Assert.Equal(2, v.PhotoId);
+        Assert.False(v.IsOnThisDay);
+        Assert.Equal(thumbs + 1, _graph.ThumbnailCalls); // only the failed on-this-day attempt hit Graph
+        await h.Svc.PendingPrefetch;
+    }
+
+    [Fact]
+    public async Task Offline_fallback_prefers_cached_photos_not_recently_shown()
+    {
+        var store = NewStore();
+        Seed(store, 10);
+        var h = New(store);
+        for (var k = 1; k <= 10; k++)
+        {
+            Assert.NotNull(await h.Fetcher.EnsureAsync(k, 640, 480, CancellationToken.None));
+            if (k < 10) store.RecordShown(k, "old", _time.GetUtcNow() - TimeSpan.FromDays(10));
+        }
+        _graph.Offline = true;
+
+        Assert.Equal(10, (await Current(h, "a")).PhotoId);
+        // Once the only fresh cached photo is taken, any cached eligible photo is better than nothing.
+        var b = await Current(h, "b");
+        Assert.NotNull(b.PhotoId);
+        Assert.NotEqual(10, b.PhotoId);
         await h.Svc.PendingPrefetch;
     }
 }

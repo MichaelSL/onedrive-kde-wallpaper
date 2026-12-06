@@ -23,7 +23,10 @@ public sealed record EligibleCandidate(
     int? Height,
     bool HasCamera);
 
-/// <summary>A wallpaper slot (one screen's plugin instance). Times are instants; stored as UTC.</summary>
+/// <summary>
+/// A wallpaper slot (one screen's plugin instance). Times are instants; stored as UTC. <c>Provisional</c> marks an
+/// offline (cache-fallback) pick that the next successful fetch replaces without moving <c>ShownSince</c>.
+/// </summary>
 public sealed record SlotRow(
     string Id,
     int IntervalMin,
@@ -33,4 +36,5 @@ public sealed record SlotRow(
     bool CurrentOnThisDay,
     DateTimeOffset? ShownSince,
     long? NextPhoto,
-    DateTimeOffset LastSeen);
+    DateTimeOffset LastSeen,
+    bool Provisional = false);
