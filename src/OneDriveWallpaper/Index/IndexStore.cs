@@ -30,8 +30,15 @@ public sealed class IndexStore : IDisposable
 
     public IndexStore(string dbPath)
     {
+        // The index reveals folder and file names: keep it private (SQLite gives -wal/-shm the database file's mode).
         var dir = Path.GetDirectoryName(Path.GetFullPath(dbPath));
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        const UnixFileMode privateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        using (new FileStream(dbPath, new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, UnixCreateMode = privateFile }))
+        {
+        }
+        if (File.GetUnixFileMode(dbPath) != privateFile) File.SetUnixFileMode(dbPath, privateFile);
         _db = Open(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
         Exec("PRAGMA journal_mode = WAL");
         Exec("PRAGMA synchronous = NORMAL");

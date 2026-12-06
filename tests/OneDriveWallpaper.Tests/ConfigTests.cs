@@ -130,4 +130,18 @@ public sealed class ConfigTests : IDisposable
         Assert.Equal(Path.Combine(home, ".local", "share", "onedrive-wallpaper", "index.db"), paths.DatabaseFile);
         Assert.Equal(Path.Combine(home, ".cache", "onedrive-wallpaper"), paths.CacheDir);
     }
+
+    [Fact]
+    public void EnsurePrivateDirectory_creates_and_tightens_to_0700()
+    {
+        const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        var created = Path.Combine(_root, "new", "dir");
+        AppPaths.EnsurePrivateDirectory(created);
+        Assert.Equal(Private, File.GetUnixFileMode(created));
+
+        var existing = Path.Combine(_root, "existing");
+        Directory.CreateDirectory(existing, Private | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        AppPaths.EnsurePrivateDirectory(existing);
+        Assert.Equal(Private, File.GetUnixFileMode(existing));
+    }
 }

@@ -12,6 +12,7 @@ Kirigami.FormLayout {
     property int cfg_FillMode
     property alias cfg_ShowCaption: showCaptionCheckBox.checked
     property alias cfg_ServicePort: servicePortSpinBox.value
+    property string cfg_SlotId
 
     // Filled from GET /status; null while unknown or when the service is unreachable.
     property var serviceStatus: null
@@ -54,6 +55,15 @@ Kirigami.FormLayout {
         });
     }
 
+    // RFC 4122 version 4 UUID (same format main.qml generates).
+    function generateUuid() {
+        return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+            const r = Math.floor(Math.random() * 16);
+            const v = c === "x" ? r : (r & 0x3) | 0x8;
+            return v.toString(16);
+        });
+    }
+
     function formatCount(n) {
         return Number(n).toLocaleString(Qt.locale(), "f", 0);
     }
@@ -65,6 +75,9 @@ Kirigami.FormLayout {
         const s = root.serviceStatus;
         switch (s.authState) {
         case "SignedIn":
+            if (s.indexing) {
+                return i18n("Signed in · Indexing… %1 photos so far · %2 eligible", root.formatCount(s.indexedCount), root.formatCount(s.eligibleCount));
+            }
             return i18n("Signed in · %1 photos indexed · %2 eligible", root.formatCount(s.indexedCount), root.formatCount(s.eligibleCount));
         case "KeyringLocked":
             return i18n("Keyring locked — unlock your desktop keyring");
@@ -151,5 +164,28 @@ Kirigami.FormLayout {
         icon.name: "edit-undo"
         enabled: root.serviceReachable && root.excludedCount > 0
         onClicked: root.request("POST", "/excluded/reset", () => root.refreshStatus())
+    }
+
+    QQC2.Button {
+        Kirigami.FormData.label: i18n("Screen slot:")
+        text: i18n("Use a new slot for this screen")
+        icon.name: "view-refresh"
+        // Takes effect on Apply; the old slot is forgotten by the service after 7 days.
+        onClicked: root.cfg_SlotId = root.generateUuid()
+    }
+
+    QQC2.Label {
+        text: i18n("Use this if two screens always show the same photo (their settings share one slot).")
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+        font: Kirigami.Theme.smallFont
+    }
+
+    // Keep the counts moving while the service indexes.
+    Timer {
+        interval: 5000
+        repeat: true
+        running: root.serviceReachable && root.serviceStatus !== null && root.serviceStatus.indexing
+        onTriggered: root.refreshStatus()
     }
 }

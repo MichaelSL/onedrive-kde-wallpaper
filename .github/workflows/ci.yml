@@ -17,7 +17,7 @@ jobs:
           dotnet-version: 11.0.x
       - run: dotnet restore
       - run: dotnet build --no-restore -c Release
-      - run: dotnet test --no-build -c Release
+      - run: dotnet test --no-build -c Release --blame-hang-timeout 2m
 
   lint:
     runs-on: ubuntu-24.04

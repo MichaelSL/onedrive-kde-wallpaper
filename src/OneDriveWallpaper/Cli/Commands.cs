@@ -67,6 +67,8 @@ public static class ExitCodes
     public const int FolderNotFound = 4;
     public const int KeyringLocked = 5;
     public const int SignInFailed = 6;
+    /// <summary>EX_CONFIG from sysexits.h; the systemd unit does not restart on it.</summary>
+    public const int ConfigError = 78;
     public const int Cancelled = 130;
 }
 
@@ -247,9 +249,22 @@ public static class Commands
         var command = new Command("serve", "Run the wallpaper service (used by systemd)");
         command.SetAction(async (_, ct) =>
         {
-            var config = LoadConfig(env);
+            AppConfig config;
+            try
+            {
+                config = LoadConfig(env);
+            }
+            catch (InvalidOperationException ex)
+            {
+                // One clear line in the journal instead of a stack trace; systemd does not restart on this code.
+                await env.Err.WriteLineAsync($"error: {ex.Message}");
+                return ExitCodes.ConfigError;
+            }
+
             using var logs = LoggerFactory.Create(b => b.AddSimpleConsole(o => o.SingleLine = true));
             var log = logs.CreateLogger("onedrive-wallpaper");
+            AppPaths.EnsurePrivateDirectory(Path.GetDirectoryName(Path.GetFullPath(env.Paths.DatabaseFile))!);
+            AppPaths.EnsurePrivateDirectory(env.Paths.CacheDir);
             using var store = new IndexStore(env.Paths.DatabaseFile);
             using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
             var tokens = await MsalTokenProvider.CreateAsync(config.ClientId, TimeProvider.System, log);

@@ -310,4 +310,26 @@ public sealed class CliTests
         Assert.Contains("Cancelled.", err.ToString());
         Assert.DoesNotContain("Could not reach OneDrive", err.ToString());
     }
+
+    [Fact]
+    public async Task Serve_with_invalid_config_exits_78_with_one_error_line()
+    {
+        var config = TempConfig();
+        Directory.CreateDirectory(Path.GetDirectoryName(config)!);
+        await File.WriteAllTextAsync(config, "{ not json");
+        try
+        {
+            var (env, _, err) = MakeLoginEnv(new FakeFlow(), "", config);
+
+            var code = await Commands.InvokeAsync(Commands.Build(env), ["serve"], env);
+
+            Assert.Equal(78, code);
+            var line = Assert.Single(err.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+            Assert.StartsWith("error: Invalid JSON in config file", line);
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(config)!, true);
+        }
+    }
 }

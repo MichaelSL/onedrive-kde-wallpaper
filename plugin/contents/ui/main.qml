@@ -59,6 +59,9 @@ WallpaperItem {
         root.poll();
     }
 
+    // The settings page can clear or replace the slot id ("Use a new slot for this screen").
+    onSlotIdChanged: Qt.callLater(root.ensureSlotId)
+
     function isValidSlotId(id) {
         return /^[A-Za-z0-9-]{1,64}$/.test(id);
     }
@@ -149,6 +152,10 @@ WallpaperItem {
             if (view.state !== "indexing") {
                 root.hideImage();
             }
+            return;
+        }
+        if (!view.imageUrl) {
+            // A photo without a servable rendition (offline, nothing cached): keep what is shown.
             return;
         }
         const url = root.baseUrl + view.imageUrl;

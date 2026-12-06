@@ -56,7 +56,7 @@ To remove everything, run `./uninstall.sh`; add `--purge` to also sign out and d
 onedrive-wallpaper login
 ```
 
-It asks for the client ID from the registration above, prints a device-code URL and code to open in a browser, then asks for the OneDrive folder holding your photos (for example `Pictures/Camera Roll`). The service is restarted afterwards and starts indexing.
+It asks for the client ID from the registration above, prints a device-code URL and code to open in a browser, then asks for the OneDrive folder holding your photos (for example `Pictures/Camera Roll`). If the service is running, it is restarted so it starts indexing; otherwise start it with `systemctl --user start onedrive-wallpaper`.
 
 ## Choose the wallpaper per screen
 
@@ -65,27 +65,28 @@ Right-click the desktop, choose **Configure Desktop and Wallpaper**, and for eac
 - **Change photo every**: 15 minutes, 1 hour, 6 hours or 1 day (default 1 day)
 - **Positioning**: Scaled and cropped (default) or Fit with blurred background
 - **Caption**: show or hide the date caption
-- **Service port**: must match `Port` in the config file (default 47833)
+- **Service port**: must match `port` in the config file (default 47833)
 - **Reset excluded photos**: clears photos you have hidden
+- **Use a new slot for this screen**: gives the screen a fresh slot after you click Apply (see Troubleshooting)
 
-Right-click the desktop for **Next photo** and **Never show this photo again**. Each screen gets its own slot, so screens can show different photos.
+Right-click the desktop for **Next photo** and **Never show this photo again**. Each screen gets its own slot, so screens can show different photos. Slots that have not been seen for 7 days (screens you removed, or slots created by other local programs) are pruned automatically.
 
 ## Configuration
 
-The service reads `$XDG_CONFIG_HOME/onedrive-wallpaper/config.json` (default `~/.config/onedrive-wallpaper/config.json`). `login` writes `ClientId` and `RootPath`; the rest are optional. After editing, run `systemctl --user restart onedrive-wallpaper`.
+The service reads `$XDG_CONFIG_HOME/onedrive-wallpaper/config.json` (default `~/.config/onedrive-wallpaper/config.json`). Keys are camelCase, as `login` writes them: it sets `clientId` and `rootPath`; the rest are optional. After editing, run `systemctl --user restart onedrive-wallpaper`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `ClientId` | none | Azure application (client) ID |
-| `RootPath` | none | OneDrive folder to use, e.g. `Pictures/Camera Roll` |
-| `Port` | `47833` | Local HTTP port (bound to 127.0.0.1 only) |
-| `CacheCapBytes` | `268435456` | Maximum size of the downloaded image cache (256 MB) |
-| `OnThisDayProbability` | `0.2` | Chance that a pick is a photo taken on today's date in a past year |
-| `RequireCameraInfo` | `true` | Only use photos that have camera EXIF data (skips most screenshots and downloads) |
-| `ExcludedPathPatterns` | `["*/Screenshots/*", "*/WhatsApp*/*"]` | Path patterns to skip |
-| `MinLongEdgePx` | `1600` | Skip photos whose longer side is smaller than this |
-| `Orientation` | `Any` | `Any`, `Landscape` or `Portrait` |
-| `DeltaPollMinutes` | `30` | How often to check OneDrive for changes |
+| `clientId` | none | Azure application (client) ID |
+| `rootPath` | none | OneDrive folder to use, e.g. `Pictures/Camera Roll` |
+| `port` | `47833` | Local HTTP port (bound to 127.0.0.1 only) |
+| `cacheCapBytes` | `268435456` | Maximum size of the downloaded image cache (256 MB) |
+| `onThisDayProbability` | `0.2` | Chance that a pick is a photo taken on today's date in a past year |
+| `requireCameraInfo` | `true` | Only use photos that have camera EXIF data (skips most screenshots and downloads) |
+| `excludedPathPatterns` | `["*/Screenshots/*", "*/WhatsApp*/*"]` | Path patterns to skip |
+| `minLongEdgePx` | `1600` | Skip photos whose longer side is smaller than this |
+| `orientation` | `Any` | `Any`, `Landscape` or `Portrait` |
+| `deltaPollMinutes` | `30` | How often to check OneDrive for changes |
 
 Other locations: index database `~/.local/share/onedrive-wallpaper/index.db`, image cache `~/.cache/onedrive-wallpaper/` (honouring `XDG_DATA_HOME` and `XDG_CACHE_HOME`).
 
@@ -114,6 +115,7 @@ onedrive-wallpaper --version               print the version (YYYY.MM.DD.N)
 | 4 | OneDrive folder not found |
 | 5 | Keyring locked |
 | 6 | Sign-in failed |
+| 78 | Invalid config file (`serve`; systemd does not restart the service) |
 | 130 | Cancelled (Ctrl+C) |
 
 ## Troubleshooting
@@ -121,13 +123,14 @@ onedrive-wallpaper --version               print the version (YYYY.MM.DD.N)
 - **Service not running** (exit code 3, or the plugin status says so): `systemctl --user start onedrive-wallpaper`, then check the logs with `journalctl --user -u onedrive-wallpaper`.
 - **Keyring locked** (exit code 5): unlock your desktop keyring (KWallet or GNOME Keyring) and retry. The token is never stored anywhere else.
 - **Not signed in**: run `onedrive-wallpaper login`.
-- **No photos appear**: run `onedrive-wallpaper status` to see how many photos are indexed and eligible. Loosen `MinLongEdgePx`, set `RequireCameraInfo` to `false`, or check `RootPath`, then restart the service.
-- **Two screens show the same photo**: re-select the OneDrive Photos wallpaper on one of the screens to give it a fresh slot.
-- **Changed `Port`**: set the same port in the plugin settings.
+- **No photos appear**: run `onedrive-wallpaper status` to see how many photos are indexed and eligible. Loosen `minLongEdgePx`, set `requireCameraInfo` to `false`, or check `rootPath`, then restart the service.
+- **Two screens show the same photo**: their settings share one slot (for example after copying wallpaper settings between screens). Open the wallpaper settings of one screen, click **Use a new slot for this screen**, then **Apply**.
+- **Changed `port`**: set the same port in the plugin settings.
+- **Service exits with status 78**: `config.json` is invalid; `journalctl --user -u onedrive-wallpaper` shows the error. Fix the file, then `systemctl --user restart onedrive-wallpaper`.
 
 ## Privacy
 
-The service only requests the read-only `Files.Read` and `offline_access` permissions and never modifies your OneDrive. The only network traffic is to Microsoft sign-in and Microsoft Graph, to list and download your photos. The index, cache and config stay on your machine; the sign-in token lives only in your keyring. The local HTTP server listens on 127.0.0.1 and rejects POST requests that lack a custom header, so web pages cannot trigger actions. There is no telemetry.
+The service only requests the read-only `Files.Read` and `offline_access` permissions and never modifies your OneDrive. The only network traffic is to Microsoft sign-in and Microsoft Graph, to list and download your photos. The index, cache and config stay on your machine; the sign-in token lives only in your keyring. The local HTTP server listens on 127.0.0.1 and rejects POST requests that lack a custom header, so web pages cannot trigger actions. Note that 127.0.0.1 is reachable by every local user and program on the machine, so they can fetch the cached wallpaper images and status from the service; the index and cache directories themselves are private to your user. There is no telemetry.
 
 ## Versioning and releases
 

@@ -53,6 +53,13 @@ fi
 
 echo "Installing in $MODE mode"
 
+# Start from an empty library directory so files dropped by a newer version never linger.
+case "$LIB_DIR" in
+    */onedrive-wallpaper) ;;
+    *) die "refusing to clear unexpected library directory '$LIB_DIR'" ;;
+esac
+[ -n "${LIB_DIR%/onedrive-wallpaper}" ] || die "refusing to clear '$LIB_DIR'"
+run rm -rf "$LIB_DIR"
 run mkdir -p "$LIB_DIR" "$BIN_DIR" "$UNIT_DIR"
 
 if [ "$MODE" = release ]; then

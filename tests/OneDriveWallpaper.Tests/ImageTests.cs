@@ -346,4 +346,20 @@ public sealed class ImageTests : IDisposable
         Assert.NotNull(cache.TryGet(1, 10, 10));
         Assert.Equal(_time.GetUtcNow(), _store.GetCacheEntryAccess("1_10x10.jpg"));
     }
+
+    [Fact]
+    public async Task Small_thumbnail_is_used_when_original_cannot_be_decoded()
+    {
+        var id = Seed();
+        var thumb = MakeImage(400, 300);
+        _graph.Thumbnails["item1"] = thumb;
+        _graph.Contents["item1"] = "\0\0\0\u0018ftypheic....."u8.ToArray(); // HEIC: SkiaSharp cannot decode it
+        var fetcher = NewFetcher(out _);
+
+        var r = await fetcher.EnsureAsync(id, 1920, 1080, CancellationToken.None);
+
+        Assert.NotNull(r);
+        Assert.Equal(1, _graph.ContentCalls);
+        Assert.Equal(thumb, File.ReadAllBytes(r.Path));
+    }
 }

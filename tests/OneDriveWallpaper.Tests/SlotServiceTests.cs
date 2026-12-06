@@ -390,15 +390,16 @@ public sealed class SlotServiceTests : IDisposable
         // Random draws in order: rotation 1, its prefetch, rotation 2, prefetch P, rotation 3 (index 2), its prefetch (index 1),
         // so neither rotation 3 nor its prefetch lands on P's discarded pick and that rendition stays unpinned.
         var h = New(store, cap: 1, rng: new FixedRandom(0.99, 0, 0, 0, 0, 2, 1)); // everything unpinned must go
-        await Current(h, "a");
-        await h.Svc.PendingPrefetch;
+        var timeout = TimeSpan.FromSeconds(10);
+        await Current(h, "a").WaitAsync(timeout);
+        await h.Svc.PendingPrefetch.WaitAsync(timeout);
         var hold = new TaskCompletionSource();
         _graph.HoldNextThumbnail = hold.Task;
-        await h.Svc.NextAsync("a", CancellationToken.None); // uses the prefetched next; its prefetch P is started
-        await _graph.ThumbnailHeld.Task.WaitAsync(TimeSpan.FromSeconds(10)); // P is fetching outside the gate
-        await h.Svc.NextAsync("a", CancellationToken.None); // slot moves on: P's pick will be discarded
+        await h.Svc.NextAsync("a", CancellationToken.None).WaitAsync(timeout); // uses the prefetched next; its prefetch P is started
+        await _graph.ThumbnailHeld.Task.WaitAsync(timeout); // P is fetching outside the gate
+        await h.Svc.NextAsync("a", CancellationToken.None).WaitAsync(timeout); // slot moves on: P's pick will be discarded
         hold.SetResult();
-        await h.Svc.PendingPrefetch;
+        await h.Svc.PendingPrefetch.WaitAsync(timeout);
 
         var slot = store.GetSlot("a")!;
         Assert.All(h.Cache.All(), r => Assert.True(r.PhotoId == slot.CurrentPhoto || r.PhotoId == slot.NextPhoto,

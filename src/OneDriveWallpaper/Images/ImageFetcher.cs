@@ -23,16 +23,18 @@ public sealed class ImageFetcher(IGraphClient graph, IndexStore store, ImageCach
         try
         {
             var thumb = await graph.GetThumbnailAsync(itemId, rw, rh, ct).ConfigureAwait(false);
-            if (thumb is not null && ImageTools.Probe(thumb) is { } size
-                && size.W >= rw * MinCoverage && size.H >= rh * MinCoverage)
-                return cache.Put(photoId, rw, rh, thumb);
+            var thumbSize = thumb is null ? null : ImageTools.Probe(thumb);
+            if (thumbSize is { } size && size.W >= rw * MinCoverage && size.H >= rh * MinCoverage)
+                return cache.Put(photoId, rw, rh, thumb!);
 
             var content = await graph.GetContentAsync(itemId, ct).ConfigureAwait(false);
-            if (ImageTools.Probe(content) is not { } actual) return null;
             // Resize from the decoded, oriented size so the aspect ratio is never distorted; store under the (rw, rh) key.
-            var (tw, th) = ImageTools.CoverSize(actual.W, actual.H, screenW, screenH);
-            if (ImageTools.ResizeToJpeg(content, tw, th) is not { } jpeg) return null;
-            return cache.Put(photoId, rw, rh, jpeg);
+            if (ImageTools.Probe(content) is { } actual
+                && ImageTools.CoverSize(actual.W, actual.H, screenW, screenH) is var (tw, th)
+                && ImageTools.ResizeToJpeg(content, tw, th) is { } jpeg)
+                return cache.Put(photoId, rw, rh, jpeg);
+            // The original cannot be decoded here (e.g. HEIC): a smaller decodable thumbnail beats no photo.
+            return thumbSize is not null ? cache.Put(photoId, rw, rh, thumb!) : null;
         }
         catch (GraphUnavailableException)
         {

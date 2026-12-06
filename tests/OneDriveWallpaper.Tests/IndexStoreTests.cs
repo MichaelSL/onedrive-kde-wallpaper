@@ -465,4 +465,28 @@ public sealed class IndexStoreTests
         Assert.Null(s.GetCandidate(all[0].PhotoId));
         Assert.Equal(scans, s.CandidateScans);
     }
+
+    [Fact]
+    public void Database_and_new_directory_are_private()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "odw-perm-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var db = Path.Combine(root, "data", "index.db");
+            using (new IndexStore(db))
+            {
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                    File.GetUnixFileMode(Path.GetDirectoryName(db)!));
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(db));
+            }
+
+            File.SetUnixFileMode(db, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            using (new IndexStore(db))
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(db));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
 }
