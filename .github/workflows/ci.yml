@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   dotnet:
     runs-on: ubuntu-24.04
@@ -29,7 +32,9 @@ jobs:
             /usr/lib/qt6/bin/qmlformat "$f" > /dev/null
           done
       - name: Shellcheck
-        run: shellcheck install.sh uninstall.sh
+        run: shellcheck install.sh uninstall.sh scripts/*.sh
+      - name: Version script tests
+        run: scripts/test-next-version.sh
 
   gitleaks:
     runs-on: ubuntu-24.04

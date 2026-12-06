@@ -1,0 +1,57 @@
+name: Release
+
+on: workflow_dispatch
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Test
+        run: dotnet test -c Release
+      - name: Compute version
+        id: version
+        run: scripts/next-version.sh >> "$GITHUB_OUTPUT"
+      - name: Publish self-contained binary
+        env:
+          PADDED: ${{ steps.version.outputs.padded }}
+          NUMERIC: ${{ steps.version.outputs.numeric }}
+        run: |
+          dotnet publish src/OneDriveWallpaper -c Release -r linux-x64 --self-contained \
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:Version="$NUMERIC" -p:InformationalVersion="$PADDED" \
+            -o out/bin
+      - name: Assemble release archive
+        env:
+          PADDED: ${{ steps.version.outputs.padded }}
+          NUMERIC: ${{ steps.version.outputs.numeric }}
+        run: |
+          name="onedrive-wallpaper-${PADDED}-linux-x64"
+          stage="dist/$name"
+          mkdir -p "$stage/bin" "$stage/packaging"
+          cp out/bin/onedrive-wallpaper "$stage/bin/"
+          cp -r plugin "$stage/plugin"
+          jq --arg v "$NUMERIC" '.KPlugin.Version = $v' plugin/metadata.json > "$stage/plugin/metadata.json"
+          cp packaging/onedrive-wallpaper.service "$stage/packaging/"
+          cp install.sh uninstall.sh LICENSE README.md "$stage/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PADDED: ${{ steps.version.outputs.padded }}
+        run: |
+          gh release create "v$PADDED" --title "v$PADDED" --target "$GITHUB_SHA" \
+            --generate-notes dist/*.tar.gz dist/*.sha256
