@@ -22,7 +22,42 @@ public sealed record CliEnv(
     TextWriter Err,
     AppPaths Paths,
     Func<int, ServiceApiClient> Api,
-    ProcessRunner Run);
+    ProcessRunner Run,
+    Func<string, Task<ILoginFlow>> Login);
+
+/// <summary>Seam over MSAL + Graph used by <c>login</c>/<c>logout</c> so failures can be simulated offline.</summary>
+public interface ILoginFlow
+{
+    AuthState State { get; }
+
+    Task LoginAsync(Func<string, Task> showMessage, CancellationToken ct);
+
+    Task ResolveFolderAsync(string path, CancellationToken ct);
+
+    Task LogoutAsync();
+}
+
+internal sealed class MsalLoginFlow(MsalTokenProvider tokens, HttpClient http) : ILoginFlow
+{
+    public AuthState State => tokens.State;
+
+    public Task LoginAsync(Func<string, Task> showMessage, CancellationToken ct) =>
+        tokens.LoginWithDeviceCodeAsync(showMessage, ct);
+
+    public async Task ResolveFolderAsync(string path, CancellationToken ct) =>
+        await new GraphClient(http, tokens).ResolveFolderIdAsync(path, ct);
+
+    public Task LogoutAsync() => tokens.LogoutAsync();
+}
+
+internal sealed class VersionAction(TextWriter output) : System.CommandLine.Invocation.SynchronousCommandLineAction
+{
+    public override int Invoke(ParseResult parseResult)
+    {
+        output.WriteLine(VersionInfo.Display);
+        return 0;
+    }
+}
 
 public static class ExitCodes
 {
@@ -31,6 +66,7 @@ public static class ExitCodes
     public const int ServiceNotRunning = 3;
     public const int FolderNotFound = 4;
     public const int KeyringLocked = 5;
+    public const int SignInFailed = 6;
 }
 
 public static class Commands
@@ -41,11 +77,17 @@ public static class Commands
     public static CliEnv DefaultEnv() => new(
         Console.In, Console.Out, Console.Error, AppPaths.FromEnvironment(),
         port => new ServiceApiClient(new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") }),
-        RunProcessAsync);
+        RunProcessAsync,
+        async clientId =>
+        {
+            var tokens = await MsalTokenProvider.CreateAsync(clientId, TimeProvider.System, NullLogger.Instance);
+            return new MsalLoginFlow(tokens, new HttpClient { Timeout = TimeSpan.FromMinutes(2) });
+        });
 
     public static RootCommand Build(CliEnv env)
     {
         var root = new RootCommand("OneDrive photo wallpaper service and control CLI");
+        root.Options.OfType<VersionOption>().Single().Action = new VersionAction(env.Out);
 
         root.Add(Serve(env));
         root.Add(Login(env));
@@ -113,9 +155,20 @@ public static class Commands
             await env.Err.WriteLineAsync($"Service not running. Start it with: systemctl --user start {ServiceName}");
             return ExitCodes.ServiceNotRunning;
         }
+        catch (Exception ex) when (ex is TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            // HttpClient timeout: the service is hung or gone.
+            await env.Err.WriteLineAsync($"Service not running. Start it with: systemctl --user start {ServiceName}");
+            return ExitCodes.ServiceNotRunning;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            await env.Err.WriteLineAsync("Unexpected response from service");
+            return 1;
+        }
         catch (ServiceApiException ex) when (ex.Status == System.Net.HttpStatusCode.NotFound)
         {
-            await env.Err.WriteLineAsync("Unknown slot.");
+            await env.Err.WriteLineAsync(ex.Message);
             return ExitCodes.Usage;
         }
         catch (Exception ex) when (ex is ServiceApiException or InvalidOperationException)
@@ -129,9 +182,9 @@ public static class Commands
 
     private static async Task<int> ExcludeCurrentAsync(CliEnv env, ServiceApiClient api, string? slot, CancellationToken ct)
     {
+        var slots = (await api.GetStatusAsync(ct)).Slots;
         if (slot is null)
         {
-            var slots = (await api.GetStatusAsync(ct)).Slots;
             if (slots.Count != 1)
             {
                 var message = slots.Count == 0
@@ -144,7 +197,20 @@ public static class Commands
             slot = slots[0].Id;
         }
 
-        await api.ExcludeCurrentAsync(slot, ct);
+        var entry = slots.FirstOrDefault(x => x.Id == slot);
+        if (entry is null)
+        {
+            await env.Err.WriteLineAsync("Unknown slot.");
+            return ExitCodes.Usage;
+        }
+
+        if (entry.PhotoId is not { } photoId)
+        {
+            await env.Err.WriteLineAsync($"Slot {slot} has no current photo.");
+            return 1;
+        }
+
+        await api.ExcludePhotoAsync(photoId, ct);
         await env.Out.WriteLineAsync($"Excluded the current photo of slot {slot}.");
         return ExitCodes.Ok;
     }
@@ -180,7 +246,7 @@ public static class Commands
             using var logs = LoggerFactory.Create(b => b.AddSimpleConsole(o => o.SingleLine = true));
             var log = logs.CreateLogger("onedrive-wallpaper");
             using var store = new IndexStore(env.Paths.DatabaseFile);
-            using var http = new HttpClient();
+            using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
             var tokens = await MsalTokenProvider.CreateAsync(config.ClientId, TimeProvider.System, log);
             var graph = new GraphClient(http, tokens);
             var deps = new ServiceDeps(
@@ -213,23 +279,30 @@ public static class Commands
                 }
             }
 
-            var tokens = await MsalTokenProvider.CreateAsync(clientId, TimeProvider.System, NullLogger.Instance);
-            if (tokens.State is AuthState.KeyringLocked)
+            var flow = await env.Login(clientId);
+            if (flow.State is AuthState.KeyringLocked)
             {
                 return await KeyringLockedAsync(env);
             }
 
             try
             {
-                await tokens.LoginWithDeviceCodeAsync(m => env.Out.WriteLineAsync(m), ct);
+                await flow.LoginAsync(m => env.Out.WriteLineAsync(m), ct);
             }
             catch (InvalidOperationException)
             {
                 return await KeyringLockedAsync(env);
             }
+            catch (Exception ex) when (ex is Microsoft.Identity.Client.MsalException or HttpRequestException or TaskCanceledException)
+            {
+                await env.Err.WriteLineAsync($"Sign-in failed: {ex.Message}");
+                return ExitCodes.SignInFailed;
+            }
 
-            using var http = new HttpClient();
-            var graph = new GraphClient(http, tokens);
+            // Persist the client id now so a failed folder step does not force re-authentication.
+            config = config with { ClientId = clientId };
+            store.Save(config);
+
             string? chosen = null;
             for (var attempt = 1; attempt <= MaxFolderAttempts && chosen is null; attempt++)
             {
@@ -245,12 +318,17 @@ public static class Commands
 
                 try
                 {
-                    await graph.ResolveFolderIdAsync(path, ct);
+                    await flow.ResolveFolderAsync(path, ct);
                     chosen = path;
                 }
                 catch (FolderNotFoundException)
                 {
                     await env.Out.WriteLineAsync($"Folder not found: {path}");
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or GraphUnavailableException)
+                {
+                    await env.Err.WriteLineAsync($"Could not reach OneDrive: {ex.Message}");
+                    return ExitCodes.SignInFailed;
                 }
             }
 
@@ -259,7 +337,7 @@ public static class Commands
                 return ExitCodes.FolderNotFound;
             }
 
-            store.Save(config with { ClientId = clientId, RootPath = chosen });
+            store.Save(config with { RootPath = chosen });
             await env.Out.WriteLineAsync($"Signed in. Photo folder: {chosen}");
 
             if (await env.Run("systemctl", ["--user", "is-active", "--quiet", ServiceName], ct) == 0)
@@ -285,15 +363,15 @@ public static class Commands
                 return ExitCodes.Ok;
             }
 
-            var tokens = await MsalTokenProvider.CreateAsync(config.ClientId, TimeProvider.System, NullLogger.Instance);
-            if (tokens.State is AuthState.KeyringLocked)
+            var flow = await env.Login(config.ClientId);
+            if (flow.State is AuthState.KeyringLocked)
             {
                 return await KeyringLockedAsync(env);
             }
 
             try
             {
-                await tokens.LogoutAsync();
+                await flow.LogoutAsync();
             }
             catch (InvalidOperationException)
             {

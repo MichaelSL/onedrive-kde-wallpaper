@@ -9,8 +9,10 @@ namespace OneDriveWallpaper.Cli;
 public sealed class ServiceNotRunningException(Exception inner)
     : Exception("The OneDrive Wallpaper service is not running.", inner);
 
-public sealed class ServiceApiException(HttpStatusCode status)
-    : Exception($"The service answered {(int)status} {status}.")
+public sealed class ServiceApiException(HttpStatusCode status, string path)
+    : Exception(status == HttpStatusCode.NotFound
+        ? (path.StartsWith("/slot/", StringComparison.Ordinal) ? "Unknown slot." : "Not found.")
+        : $"The service answered {(int)status} {status}.")
 {
     public HttpStatusCode Status { get; } = status;
 }
@@ -29,18 +31,8 @@ public sealed class ServiceApiClient(HttpClient http)
     public Task NextAsync(string? slot, CancellationToken ct = default) =>
         PostAsync(slot is null ? "/slots/next" : $"/slot/{Uri.EscapeDataString(slot)}/next", ct);
 
-    public async Task ExcludeCurrentAsync(string slot, CancellationToken ct = default)
-    {
-        var status = await GetStatusAsync(ct);
-        var entry = status.Slots.FirstOrDefault(s => s.Id == slot)
-            ?? throw new ServiceApiException(HttpStatusCode.NotFound);
-        if (entry.PhotoId is not { } photoId)
-        {
-            throw new InvalidOperationException($"Slot '{slot}' has no current photo.");
-        }
-
-        await PostAsync($"/photo/{photoId}/exclude", ct);
-    }
+    public Task ExcludePhotoAsync(long photoId, CancellationToken ct = default) =>
+        PostAsync($"/photo/{photoId}/exclude", ct);
 
     public Task<int> ResetExclusionsAsync(CancellationToken ct = default) =>
         SendAsync(HttpMethod.Post, "/excluded/reset", async r =>
@@ -73,7 +65,7 @@ public sealed class ServiceApiClient(HttpClient http)
         {
             if (!response.IsSuccessStatusCode)
             {
-                throw new ServiceApiException(response.StatusCode);
+                throw new ServiceApiException(response.StatusCode, path);
             }
 
             return await read(response);

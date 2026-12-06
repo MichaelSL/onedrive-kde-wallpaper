@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Net;
 using Xunit;
+using OneDriveWallpaper.Auth;
 using OneDriveWallpaper.Cli;
 using OneDriveWallpaper.Config;
 using OneDriveWallpaper.Tests.Fakes;
@@ -20,6 +21,44 @@ public sealed class CliTests
          "lastSync":null,"lastError":null,"slots":[{"id":"a","photoId":7,"lastSeen":"2026-12-05T10:01:00+00:00"}]}
         """;
 
+    private sealed class FakeFlow : ILoginFlow
+    {
+        public AuthState State { get; set; } = AuthState.NotSignedIn;
+        public Exception? LoginError { get; set; }
+        public Func<string, Exception?> Resolve { get; set; } = _ => null;
+        public List<string> Resolved { get; } = [];
+
+        public Task LoginAsync(Func<string, Task> showMessage, CancellationToken ct) =>
+            LoginError is null ? Task.CompletedTask : Task.FromException(LoginError);
+
+        public Task ResolveFolderAsync(string path, CancellationToken ct)
+        {
+            Resolved.Add(path);
+            return Resolve(path) is { } e ? Task.FromException(e) : Task.CompletedTask;
+        }
+
+        public Task LogoutAsync() => Task.CompletedTask;
+    }
+
+    private static string TempConfig() =>
+        Path.Combine(Path.GetTempPath(), "odw-cli-" + Guid.NewGuid().ToString("N"), "config.json");
+
+    private static (CliEnv Env, StringWriter Out, StringWriter Err) MakeLoginEnv(FakeFlow flow, string input, string config, List<string>? processes = null)
+    {
+        var o = new StringWriter();
+        var e = new StringWriter();
+        var env = new CliEnv(
+            new StringReader(input), o, e, new AppPaths(config, "/nonexistent/index.db", "/nonexistent/cache"),
+            _ => throw new InvalidOperationException("no api"),
+            (f, a, _) =>
+            {
+                processes?.Add(f + " " + string.Join(' ', a));
+                return Task.FromResult(0);
+            },
+            _ => Task.FromResult<ILoginFlow>(flow));
+        return (env, o, e);
+    }
+
     private static (CliEnv Env, StringWriter Out, StringWriter Err) MakeEnv(HttpMessageHandler handler)
     {
         var o = new StringWriter();
@@ -28,7 +67,8 @@ public sealed class CliTests
         var env = new CliEnv(
             TextReader.Null, o, e, paths,
             _ => new ServiceApiClient(new HttpClient(handler) { BaseAddress = new Uri("http://127.0.0.1:47833") }),
-            (_, _, _) => throw new InvalidOperationException("no processes in tests"));
+            (_, _, _) => throw new InvalidOperationException("no processes in tests"),
+            _ => throw new InvalidOperationException("no login in tests"));
         return (env, o, e);
     }
 
@@ -73,7 +113,6 @@ public sealed class CliTests
     {
         var handler = new StubHttpHandler()
             .EnqueueJson(OneSlot)
-            .EnqueueJson(OneSlot)
             .Enqueue(r =>
             {
                 Assert.True(r.Headers.Contains("X-OneDrive-Wallpaper"));
@@ -84,8 +123,8 @@ public sealed class CliTests
         var code = await Run(env, "exclude-current");
 
         Assert.Equal(0, code);
-        Assert.Equal("/photo/7/exclude", handler.Requests[2].Uri.AbsolutePath);
-        Assert.Equal(HttpMethod.Post, handler.Requests[2].Method);
+        Assert.Equal("/photo/7/exclude", handler.Requests[1].Uri.AbsolutePath);
+        Assert.Equal(HttpMethod.Post, handler.Requests[1].Method);
     }
 
     [Fact]
@@ -131,7 +170,109 @@ public sealed class CliTests
         var code = await Run(env, "--version");
 
         Assert.Equal(0, code);
-        // The built-in option reports the entry assembly (testhost here); the real binary is checked by running it.
-        Assert.False(string.IsNullOrWhiteSpace(o.ToString()));
+        Assert.Equal(VersionInfo.Display, o.ToString().Trim());
+    }
+
+    [Fact]
+    public async Task Timeout_maps_to_service_not_running()
+    {
+        var handler = new StubHttpHandler().Enqueue(_ => throw new TaskCanceledException("timeout"));
+        var (env, _, err) = MakeEnv(handler);
+
+        Assert.Equal(3, await Run(env, "status"));
+        Assert.Contains("Service not running", err.ToString());
+    }
+
+    [Fact]
+    public async Task Bad_body_maps_to_unexpected_response()
+    {
+        var handler = new StubHttpHandler().EnqueueJson("not json");
+        var (env, _, err) = MakeEnv(handler);
+
+        Assert.Equal(1, await Run(env, "status"));
+        Assert.Contains("Unexpected response from service", err.ToString());
+    }
+
+    [Fact]
+    public async Task Not_found_message_depends_on_endpoint()
+    {
+        var handler = new StubHttpHandler().Enqueue(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        var (env, _, err) = MakeEnv(handler);
+
+        Assert.Equal(2, await Run(env, "next", "--slot", "zz"));
+        Assert.Contains("Unknown slot.", err.ToString());
+
+        var (env2, _, err2) = MakeEnv(new StubHttpHandler().Enqueue(_ => new HttpResponseMessage(HttpStatusCode.NotFound)));
+        Assert.Equal(2, await Run(env2, "reindex"));
+        Assert.Contains("Not found.", err2.ToString());
+    }
+
+    [Fact]
+    public async Task Exclude_current_fetches_status_once()
+    {
+        var handler = new StubHttpHandler().EnqueueJson(OneSlot).Enqueue(_ => new HttpResponseMessage(HttpStatusCode.NoContent));
+        var (env, _, _) = MakeEnv(handler);
+
+        Assert.Equal(0, await Run(env, "exclude-current", "--slot", "a"));
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task Login_maps_msal_failure_to_exit_6()
+    {
+        var flow = new FakeFlow { LoginError = new Microsoft.Identity.Client.MsalClientException("code_expired", "The code expired.") };
+        var (env, _, err) = MakeLoginEnv(flow, "client-id\n", TempConfig());
+
+        Assert.Equal(6, await Run(env, "login"));
+        Assert.Contains("Sign-in failed: ", err.ToString());
+    }
+
+    [Fact]
+    public async Task Login_maps_network_failure_to_exit_6()
+    {
+        var flow = new FakeFlow { LoginError = new HttpRequestException("no network") };
+        var (env, _, err) = MakeLoginEnv(flow, "client-id\n", TempConfig());
+
+        Assert.Equal(6, await Run(env, "login"));
+        Assert.Contains("Sign-in failed: no network", err.ToString());
+    }
+
+    [Fact]
+    public async Task Login_keyring_locked_exits_5()
+    {
+        var flow = new FakeFlow { State = AuthState.KeyringLocked };
+        var (env, _, err) = MakeLoginEnv(flow, "client-id\n", TempConfig());
+
+        Assert.Equal(5, await Run(env, "login"));
+        Assert.Contains("Keyring is locked", err.ToString());
+    }
+
+    [Fact]
+    public async Task Login_folder_not_found_three_times_exits_4_but_keeps_client_id()
+    {
+        var flow = new FakeFlow { Resolve = p => new OneDriveWallpaper.Graph.FolderNotFoundException(p) };
+        var config = TempConfig();
+        var (env, o, _) = MakeLoginEnv(flow, "client-id\na\nb\nc\n", config);
+
+        Assert.Equal(4, await Run(env, "login"));
+        Assert.Equal(3, flow.Resolved.Count);
+        Assert.Contains("Folder not found: b", o.ToString());
+        Assert.Equal("client-id", new ConfigStore(config).Load().ClientId);
+    }
+
+    [Fact]
+    public async Task Login_success_saves_folder_and_restarts_active_service()
+    {
+        var flow = new FakeFlow();
+        var config = TempConfig();
+        var processes = new List<string>();
+        var (env, o, _) = MakeLoginEnv(flow, "client-id\nPictures/Camera Roll\n", config, processes);
+
+        Assert.Equal(0, await Run(env, "login"));
+        var saved = new ConfigStore(config).Load();
+        Assert.Equal("Pictures/Camera Roll", saved.RootPath);
+        Assert.Equal("client-id", saved.ClientId);
+        Assert.Contains("systemctl --user restart onedrive-wallpaper", processes);
+        Assert.Contains("restarted", o.ToString());
     }
 }
