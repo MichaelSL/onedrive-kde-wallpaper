@@ -70,6 +70,9 @@ public static class ServiceHost
         configure?.Invoke(builder);
 
         var app = builder.Build();
+        // In-flight rotations run on the service lifetime, not on requests; stop them when the host stops.
+        var slots = app.Services.GetRequiredService<SlotService>();
+        app.Lifetime.ApplicationStopping.Register(slots.Dispose);
         ApiEndpoints.Map(app, deps.Config.Port);
         return app;
     }

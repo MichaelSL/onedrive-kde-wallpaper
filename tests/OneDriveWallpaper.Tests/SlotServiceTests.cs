@@ -570,4 +570,46 @@ public sealed class SlotServiceTests : IDisposable
         Assert.NotEqual(10, b.PhotoId);
         await h.Svc.PendingPrefetch;
     }
+
+    [Fact]
+    public async Task Aborted_request_does_not_cancel_its_rotation()
+    {
+        var store = NewStore();
+        Seed(store, 1); // a single photo: the prefetch has nothing to pick, so every thumbnail call is a rotation fetch
+        var h = New(store);
+        var hold = new TaskCompletionSource();
+        _graph.HoldNextThumbnail = hold.Task;
+        using var cts = new CancellationTokenSource();
+
+        var aborted = h.Svc.GetCurrentAsync("a", W, H, Daily, cts.Token);
+        await _graph.ThumbnailHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cts.Cancel(); // the plugin's XHR timed out
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => aborted.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        var joined = Current(h, "a"); // the next poll joins the rotation still in flight
+        hold.SetResult();
+        var v = await joined.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, v.PhotoId);
+        Assert.Equal("ok", v.State);
+        Assert.Equal(1, _graph.ThumbnailCalls);
+        Assert.Equal(1, (await Current(h, "a")).PhotoId);
+        Assert.Equal(1, _graph.ThumbnailCalls);
+        await h.Svc.PendingPrefetch.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public async Task Disposing_the_service_cancels_in_flight_rotation()
+    {
+        var store = NewStore();
+        Seed(store, 1);
+        var h = New(store);
+        _graph.HoldNextThumbnail = new TaskCompletionSource().Task; // never completes
+        var pending = Current(h, "a");
+        await _graph.ThumbnailHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        h.Svc.Dispose();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
 }

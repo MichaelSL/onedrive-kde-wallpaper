@@ -15,6 +15,8 @@ public sealed record SlotView(long? PhotoId, string? ImageUrl, string? TakenDate
 /// <summary>
 /// Per-screen slots: persists each slot's current photo, rotates it when due, prefetches the next one in the
 /// background and keeps the photos in use pinned in the image cache. Slot mutations are serialised.
+/// Rotations and prefetches run on the service lifetime, not on the caller's token: a request that gives up only
+/// stops waiting, the rotation finishes and its result is kept. Concurrent polls of one slot share one run.
 /// </summary>
 public sealed class SlotService(
     IndexStore store,
@@ -24,7 +26,7 @@ public sealed class SlotService(
     Func<AppConfig> config,
     TimeProvider time,
     TimeZoneInfo tz,
-    ILogger<SlotService>? log = null)
+    ILogger<SlotService>? log = null) : IDisposable
 {
     private const int MaxRetryPicks = 5;
     private static readonly TimeSpan StaleSlotAge = TimeSpan.FromDays(7);
@@ -36,6 +38,12 @@ public sealed class SlotService(
     private readonly object _prefetchLock = new();
     private readonly HashSet<Task> _prefetches = [];
     private readonly Dictionary<string, (Task Task, DateTimeOffset StartedAt)> _prefetchBySlot = [];
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly object _pollLock = new();
+    private readonly Dictionary<string, Task<SlotView>> _polls = [];
+
+    /// <summary>Cancels in-flight rotations and prefetches (service shutdown). Idempotent.</summary>
+    public void Dispose() => _lifetime.Cancel();
 
     /// <summary>Set by the host; reports whether an index sync is running (for the "indexing" state).</summary>
     public Func<bool> IsIndexing { get; set; } = () => false;
@@ -46,7 +54,52 @@ public sealed class SlotService(
         get { lock (_prefetchLock) return Task.WhenAll(_prefetches); }
     }
 
-    public async Task<SlotView> GetCurrentAsync(string slotId, int w, int h, int intervalMinutes, CancellationToken ct)
+    /// <summary>
+    /// The slot's view, rotating first when due. Joins a poll of the same slot that is already running;
+    /// <paramref name="ct"/> only bounds the wait.
+    /// </summary>
+    public Task<SlotView> GetCurrentAsync(string slotId, int w, int h, int intervalMinutes, CancellationToken ct)
+    {
+        Task<SlotView>? work;
+        lock (_pollLock)
+        {
+            if (!_polls.TryGetValue(slotId, out work))
+            {
+                var token = _lifetime.Token;
+                work = Task.Run(() => CurrentCoreAsync(slotId, w, h, intervalMinutes, token), token);
+                _polls[slotId] = work;
+                work.ContinueWith(t =>
+                {
+                    _ = t.Exception; // observed: every waiter may have given up
+                    lock (_pollLock)
+                        if (_polls.TryGetValue(slotId, out var cur) && cur == t) _polls.Remove(slotId);
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+        return work.WaitAsync(ct);
+    }
+
+    /// <summary>Rotates the slot now. Throws <see cref="KeyNotFoundException"/> for an unknown slot.</summary>
+    public Task<SlotView> NextAsync(string slotId, CancellationToken ct) => Detached(t => NextCoreAsync(slotId, t), ct);
+
+    public Task NextAllAsync(CancellationToken ct) => Detached(NextAllCoreAsync, ct);
+
+    /// <summary>Excludes the photo, then rotates every slot currently showing it.</summary>
+    public Task ExcludeAsync(long photoId, CancellationToken ct) => Detached(t => ExcludeCoreAsync(photoId, t), ct);
+
+    private Task<T> Detached<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct)
+    {
+        var token = _lifetime.Token;
+        var task = Task.Run(() => work(token), token);
+        task.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return task.WaitAsync(ct);
+    }
+
+    private Task Detached(Func<CancellationToken, Task> work, CancellationToken ct) =>
+        Detached(async t => { await work(t).ConfigureAwait(false); return true; }, ct);
+
+    private async Task<SlotView> CurrentCoreAsync(string slotId, int w, int h, int intervalMinutes, CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -85,8 +138,7 @@ public sealed class SlotService(
         }
     }
 
-    /// <summary>Rotates the slot now. Throws <see cref="KeyNotFoundException"/> for an unknown slot.</summary>
-    public async Task<SlotView> NextAsync(string slotId, CancellationToken ct)
+    private async Task<SlotView> NextCoreAsync(string slotId, CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -100,7 +152,7 @@ public sealed class SlotService(
         }
     }
 
-    public async Task NextAllAsync(CancellationToken ct)
+    private async Task NextAllCoreAsync(CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -115,8 +167,7 @@ public sealed class SlotService(
         }
     }
 
-    /// <summary>Excludes the photo, then rotates every slot currently showing it.</summary>
-    public async Task ExcludeAsync(long photoId, CancellationToken ct)
+    private async Task ExcludeCoreAsync(long photoId, CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -314,7 +365,8 @@ public sealed class SlotService(
 
     private void StartPrefetch(string slotId, long current)
     {
-        var task = Task.Run(() => PrefetchAsync(slotId, current));
+        var token = _lifetime.Token;
+        var task = Task.Run(() => PrefetchAsync(slotId, current, token), CancellationToken.None);
         lock (_prefetchLock)
         {
             _prefetches.Add(task);
@@ -342,13 +394,13 @@ public sealed class SlotService(
     /// Picks (under the gate), fetches (outside it), then records the slot's next photo (under the gate) unless the
     /// slot moved on meanwhile or another slot took the photo. Errors are logged and swallowed.
     /// </summary>
-    private async Task PrefetchAsync(string slotId, long current)
+    private async Task PrefetchAsync(string slotId, long current, CancellationToken ct)
     {
         try
         {
             PickResult? pick;
             int w, h;
-            await _gate.WaitAsync().ConfigureAwait(false);
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 var row = store.GetSlot(slotId);
@@ -363,9 +415,9 @@ public sealed class SlotService(
             }
             if (pick is null) return;
 
-            if (await EnsureAsync(pick.PhotoId, w, h, CancellationToken.None).ConfigureAwait(false) is null) return;
+            if (await EnsureAsync(pick.PhotoId, w, h, ct).ConfigureAwait(false) is null) return;
 
-            await _gate.WaitAsync().ConfigureAwait(false);
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 var row = store.GetSlot(slotId);
@@ -378,6 +430,10 @@ public sealed class SlotService(
             {
                 _gate.Release();
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Service shutting down.
         }
         catch (Exception ex)
         {

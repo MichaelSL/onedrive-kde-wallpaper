@@ -63,7 +63,7 @@ public sealed class FakeGraphClient : IGraphClient
         {
             HoldNextThumbnail = null;
             ThumbnailHeld.TrySetResult();
-            await hold;
+            await hold.WaitAsync(ct);
         }
         if (Offline) throw new GraphUnavailableException("offline");
         return Thumbnails.TryGetValue(itemId, out var b) ? b : null;

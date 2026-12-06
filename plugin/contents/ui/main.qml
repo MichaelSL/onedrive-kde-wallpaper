@@ -80,10 +80,12 @@ WallpaperItem {
     }
 
     // Sends a request to the local service; onDone(status, responseText) gets status 0 on network error or timeout.
-    function request(method, path, onDone) {
+    function request(method, path, onDone, timeoutMs) {
         const xhr = new XMLHttpRequest();
         let finished = false;
-        const timeout = timeoutComponent.createObject(root);
+        const timeout = timeoutComponent.createObject(root, {
+            "interval": timeoutMs || 10000
+        });
         const finish = (status, body) => {
             if (finished) {
                 return;
@@ -118,6 +120,7 @@ WallpaperItem {
         }
         root.pollInFlight = true;
         const path = "/slot/" + root.slotId + "/current?w=" + root.requestWidth + "&h=" + root.requestHeight + "&interval=" + root.intervalMinutes;
+        // A rotation may download a photo; the service keeps going if we give up, so wait generously.
         root.request("GET", path, (status, body) => {
             if (status === 200) {
                 root.applySlotView(body);
@@ -128,7 +131,7 @@ WallpaperItem {
                 root.pollQueued = false;
                 Qt.callLater(root.poll);
             }
-        });
+        }, 60000);
     }
 
     function applySlotView(body) {
