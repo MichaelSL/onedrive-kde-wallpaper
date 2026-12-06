@@ -27,13 +27,20 @@ public sealed class CliTests
         public Exception? LoginError { get; set; }
         public Func<string, Exception?> Resolve { get; set; } = _ => null;
         public List<string> Resolved { get; } = [];
+        public Action? OnResolve { get; set; }
 
-        public Task LoginAsync(Func<string, Task> showMessage, CancellationToken ct) =>
-            LoginError is null ? Task.CompletedTask : Task.FromException(LoginError);
+        public Action? OnLogin { get; set; }
+
+        public Task LoginAsync(Func<string, Task> showMessage, CancellationToken ct)
+        {
+            OnLogin?.Invoke();
+            return LoginError is null ? Task.CompletedTask : Task.FromException(LoginError);
+        }
 
         public Task ResolveFolderAsync(string path, CancellationToken ct)
         {
             Resolved.Add(path);
+            OnResolve?.Invoke();
             return Resolve(path) is { } e ? Task.FromException(e) : Task.CompletedTask;
         }
 
@@ -274,5 +281,33 @@ public sealed class CliTests
         Assert.Equal("client-id", saved.ClientId);
         Assert.Contains("systemctl --user restart onedrive-wallpaper", processes);
         Assert.Contains("restarted", o.ToString());
+    }
+
+    [Fact]
+    public async Task Login_cancelled_during_sign_in_exits_130()
+    {
+        using var cts = new CancellationTokenSource();
+        var flow = new FakeFlow { LoginError = new TaskCanceledException(), OnLogin = cts.Cancel };
+        var (env, _, err) = MakeLoginEnv(flow, "client-id\n", TempConfig());
+
+        var code = await Commands.InvokeAsync(Commands.Build(env), ["login"], env, cts.Token);
+
+        Assert.Equal(130, code);
+        Assert.Contains("Cancelled.", err.ToString());
+        Assert.DoesNotContain("Sign-in failed", err.ToString());
+    }
+
+    [Fact]
+    public async Task Login_cancelled_during_folder_resolution_exits_130()
+    {
+        using var cts = new CancellationTokenSource();
+        var flow = new FakeFlow { Resolve = _ => new TaskCanceledException(), OnResolve = cts.Cancel };
+        var (env, _, err) = MakeLoginEnv(flow, "client-id\nPictures\n", TempConfig());
+
+        var code = await Commands.InvokeAsync(Commands.Build(env), ["login"], env, cts.Token);
+
+        Assert.Equal(130, code);
+        Assert.Contains("Cancelled.", err.ToString());
+        Assert.DoesNotContain("Could not reach OneDrive", err.ToString());
     }
 }

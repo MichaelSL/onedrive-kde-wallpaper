@@ -67,6 +67,7 @@ public static class ExitCodes
     public const int FolderNotFound = 4;
     public const int KeyringLocked = 5;
     public const int SignInFailed = 6;
+    public const int Cancelled = 130;
 }
 
 public static class Commands
@@ -149,6 +150,10 @@ public static class Commands
         {
             var port = LoadConfig(env).Port;
             return await body(env.Api(port));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return await CancelledAsync(env);
         }
         catch (ServiceNotRunningException)
         {
@@ -289,6 +294,10 @@ public static class Commands
             {
                 await flow.LoginAsync(m => env.Out.WriteLineAsync(m), ct);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return await CancelledAsync(env);
+            }
             catch (InvalidOperationException)
             {
                 return await KeyringLockedAsync(env);
@@ -320,6 +329,10 @@ public static class Commands
                 {
                     await flow.ResolveFolderAsync(path, ct);
                     chosen = path;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return await CancelledAsync(env);
                 }
                 catch (FolderNotFoundException)
                 {
@@ -382,6 +395,12 @@ public static class Commands
             return ExitCodes.Ok;
         });
         return command;
+    }
+
+    private static async Task<int> CancelledAsync(CliEnv env)
+    {
+        await env.Err.WriteLineAsync("Cancelled.");
+        return ExitCodes.Cancelled;
     }
 
     private static async Task<int> KeyringLockedAsync(CliEnv env)
