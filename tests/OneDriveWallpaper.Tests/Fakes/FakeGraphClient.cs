@@ -19,6 +19,12 @@ public sealed class FakeGraphClient : IGraphClient
     public int ThumbnailCalls { get; private set; }
     public int ContentCalls { get; private set; }
 
+    /// <summary>When set, the next thumbnail request waits for this task (one-shot), so tests can interleave work.</summary>
+    public Task? HoldNextThumbnail { get; set; }
+
+    /// <summary>Completes when a thumbnail request starts waiting on <see cref="HoldNextThumbnail"/>.</summary>
+    public TaskCompletionSource ThumbnailHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     /// <summary>Queues a response (DeltaPage or Exception) for the given link; later requests reuse the last one.</summary>
     public FakeGraphClient On(string? link, object pageOrException)
     {
@@ -50,11 +56,17 @@ public sealed class FakeGraphClient : IGraphClient
         return next is Exception ex ? Task.FromException<DeltaPage>(ex) : Task.FromResult((DeltaPage)next);
     }
 
-    public Task<byte[]?> GetThumbnailAsync(string itemId, int width, int height, CancellationToken ct)
+    public async Task<byte[]?> GetThumbnailAsync(string itemId, int width, int height, CancellationToken ct)
     {
         ThumbnailCalls++;
+        if (HoldNextThumbnail is { } hold)
+        {
+            HoldNextThumbnail = null;
+            ThumbnailHeld.TrySetResult();
+            await hold;
+        }
         if (Offline) throw new GraphUnavailableException("offline");
-        return Task.FromResult(Thumbnails.TryGetValue(itemId, out var b) ? b : null);
+        return Thumbnails.TryGetValue(itemId, out var b) ? b : null;
     }
 
     public Task<byte[]> GetContentAsync(string itemId, CancellationToken ct)

@@ -346,6 +346,11 @@ public sealed class IndexStore : IDisposable
                 ("$p", photoId), ("$a", DateTimeOffset.UtcNow.ToString(Iso, CultureInfo.InvariantCulture)));
     }
 
+    public bool IsExcluded(long photoId)
+    {
+        lock (_lock) return Scalar("SELECT 1 FROM exclusions WHERE photo_id = $p", ("$p", photoId)) is not null;
+    }
+
     public int ResetExclusions()
     {
         lock (_lock)

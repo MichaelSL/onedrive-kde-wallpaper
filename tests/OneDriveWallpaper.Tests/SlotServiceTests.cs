@@ -315,6 +315,97 @@ public sealed class SlotServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Excluding_only_photo_returns_no_photo()
+    {
+        var store = NewStore();
+        Seed(store, 1);
+        var h = New(store);
+        var first = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        foreach (var r in h.Cache.All()) File.Delete(r.Path); // any fetch of the excluded photo would now hit Graph
+        var (thumbs, contents) = (_graph.ThumbnailCalls, _graph.ContentCalls);
+
+        await h.Svc.ExcludeAsync(first.PhotoId!.Value, CancellationToken.None);
+        var v = await Current(h, "a");
+
+        Assert.Equal(new SlotView(null, null, null, false, null, "no_photos"), v);
+        var slot = store.GetSlot("a")!;
+        Assert.Null(slot.CurrentPhoto);
+        Assert.Null(slot.NextPhoto);
+        Assert.Equal((thumbs, contents), (_graph.ThumbnailCalls, _graph.ContentCalls));
+    }
+
+    [Fact]
+    public async Task Excluding_while_offline_with_only_that_photo_cached_returns_no_photo()
+    {
+        var store = NewStore();
+        Seed(store, 2);
+        var h = New(store);
+        var first = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        store.SaveSlot(store.GetSlot("a")! with { NextPhoto = null });
+        foreach (var r in h.Cache.All().Where(r => r.PhotoId != first.PhotoId)) File.Delete(r.Path);
+        _graph.Offline = true;
+        var thumbs = _graph.ThumbnailCalls;
+
+        await h.Svc.ExcludeAsync(first.PhotoId!.Value, CancellationToken.None);
+        var v = await Current(h, "a");
+
+        // The other photo is eligible but unfetchable; the excluded one must not be shown even though it is cached.
+        Assert.Null(v.PhotoId);
+        Assert.Null(v.ImageUrl);
+        Assert.Equal("offline", v.State);
+        Assert.Null(store.GetSlot("a")!.CurrentPhoto);
+        // Only the replacement candidate was tried (once per rotation attempt), never the excluded photo.
+        Assert.Equal(thumbs + 2, _graph.ThumbnailCalls);
+    }
+
+    [Fact]
+    public async Task Deleted_current_kept_when_no_replacement_available()
+    {
+        var store = NewStore();
+        Seed(store, 1);
+        var h = New(store);
+        var first = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        store.MarkDeleted("i1");
+        store.RebuildPaths();
+        var (thumbs, contents) = (_graph.ThumbnailCalls, _graph.ContentCalls);
+
+        var v = await Current(h, "a");
+
+        Assert.Equal(first.PhotoId, v.PhotoId);
+        Assert.Equal(first.ImageUrl, v.ImageUrl);
+        Assert.Equal("14 March 2016", v.Caption);
+        Assert.Equal("offline", v.State);
+        Assert.Equal(first.PhotoId, store.GetSlot("a")!.CurrentPhoto);
+        Assert.Equal((thumbs, contents), (_graph.ThumbnailCalls, _graph.ContentCalls));
+    }
+
+    [Fact]
+    public async Task Prefetch_evicts_to_cache_cap_even_when_its_pick_is_discarded()
+    {
+        var store = NewStore();
+        Seed(store, 6);
+        // Random draws in order: rotation 1, its prefetch, rotation 2, prefetch P, rotation 3 (index 2), its prefetch (index 1),
+        // so neither rotation 3 nor its prefetch lands on P's discarded pick and that rendition stays unpinned.
+        var h = New(store, cap: 1, rng: new FixedRandom(0.99, 0, 0, 0, 0, 2, 1)); // everything unpinned must go
+        await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        var hold = new TaskCompletionSource();
+        _graph.HoldNextThumbnail = hold.Task;
+        await h.Svc.NextAsync("a", CancellationToken.None); // uses the prefetched next; its prefetch P is started
+        await _graph.ThumbnailHeld.Task.WaitAsync(TimeSpan.FromSeconds(10)); // P is fetching outside the gate
+        await h.Svc.NextAsync("a", CancellationToken.None); // slot moves on: P's pick will be discarded
+        hold.SetResult();
+        await h.Svc.PendingPrefetch;
+
+        var slot = store.GetSlot("a")!;
+        Assert.All(h.Cache.All(), r => Assert.True(r.PhotoId == slot.CurrentPhoto || r.PhotoId == slot.NextPhoto,
+            $"unpinned rendition of photo {r.PhotoId} left in a full cache"));
+    }
+
+    [Fact]
     public async Task Stale_slots_pruned_after_7_days()
     {
         var store = NewStore();

@@ -14,7 +14,7 @@ public sealed record SlotView(long? PhotoId, string? ImageUrl, string? TakenDate
 
 /// <summary>
 /// Per-screen slots: persists each slot's current photo, rotates it when due, prefetches the next one in the
-/// background and keeps the photos in use pinned in the image cache. All mutations are serialised.
+/// background and keeps the photos in use pinned in the image cache. Slot mutations are serialised.
 /// </summary>
 public sealed class SlotService(
     IndexStore store,
@@ -116,12 +116,8 @@ public sealed class SlotService(
         }
     }
 
-    public int ResetExclusions()
-    {
-        _gate.Wait();
-        try { return store.ResetExclusions(); }
-        finally { _gate.Release(); }
-    }
+    /// <summary>Clears all exclusions. Touches only the (thread-safe) store, so it does not take the gate.</summary>
+    public int ResetExclusions() => store.ResetExclusions();
 
     private sealed record Context(
         EligibilityRules Rules,
@@ -152,7 +148,14 @@ public sealed class SlotService(
         var chosen = await ChooseAsync(row, ctx, ct).ConfigureAwait(false);
         if (chosen is null)
         {
-            if (row.CurrentPhoto is null) return Empty(ctx);
+            if (row.CurrentPhoto is not long current) return Empty(ctx);
+            if (!MayKeep(current, ctx))
+            {
+                // Never keep showing a photo the user excluded or that the rules now reject.
+                store.SaveSlot(row with { CurrentPhoto = null, CurrentOnThisDay = false, ShownSince = null, NextPhoto = null });
+                cache.Evict(Pinned());
+                return Empty(ctx);
+            }
             var (r, offline) = await RenditionOfCurrentAsync(row, ct).ConfigureAwait(false);
             return View(row, r, offline, ctx);
         }
@@ -206,6 +209,14 @@ public sealed class SlotService(
         if (cached.Count == 0) return null;
         return (cached[Random.Shared.Next(cached.Count)].First(), false, true);
     }
+
+    /// <summary>
+    /// A current photo may stay after a failed rotation if it is still eligible, or if its items were deleted on
+    /// OneDrive (its cached image is served until a replacement is found). Excluded or rule-rejected photos may not.
+    /// </summary>
+    private bool MayKeep(long photoId, Context ctx) =>
+        ctx.Eligible.ContainsKey(photoId)
+        || (!store.IsExcluded(photoId) && store.GetItemIdForPhoto(photoId) is null);
 
     private PickResult? Pick(Context ctx, double pOnThisDay, IReadOnlySet<long> busy) =>
         picker.Pick(ctx.Rules, pOnThisDay, ctx.Today, ctx.Now, ctx.StartOfToday, busy);
@@ -300,9 +311,10 @@ public sealed class SlotService(
             try
             {
                 var row = store.GetSlot(slotId);
-                if (row is null || row.CurrentPhoto != current || row.NextPhoto is not null) return;
-                if (BusyFor(row).Contains(pick.PhotoId)) return;
-                store.SaveSlot(row with { NextPhoto = pick.PhotoId });
+                if (row is not null && row.CurrentPhoto == current && row.NextPhoto is null && !BusyFor(row).Contains(pick.PhotoId))
+                    store.SaveSlot(row with { NextPhoto = pick.PhotoId });
+                // The rendition just written (kept or not) may have pushed the cache over its cap.
+                cache.Evict(Pinned());
             }
             finally
             {
