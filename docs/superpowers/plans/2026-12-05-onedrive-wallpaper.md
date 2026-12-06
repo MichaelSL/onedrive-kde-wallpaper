@@ -461,3 +461,42 @@ WantedBy=graphical-session.target
 - [ ] **Step 2:** `gh repo create MichaelSL/onedrive-kde-wallpaper --public --description "KDE Plasma 6 wallpaper that shows photos from a OneDrive folder without syncing it"`; enable scanning: `gh api -X PATCH repos/MichaelSL/onedrive-kde-wallpaper -f 'security_and_analysis[secret_scanning][status]=enabled' -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled'`.
 - [ ] **Step 3:** Run gitleaks locally over history (`gitleaks git .` if installed, else rely on CI) → no findings. Push `main` and the branch with `but push` (per gitbutler skill); open no PR unless the user asks.
 - [ ] **Step 4:** `gh run watch` → CI green.
+
+---
+
+## Addendum (2026-12-05, after final review)
+
+User decisions: fix the open final-review issues; reload config live using the .NET options/change-token machinery (`IOptionsMonitor<AppConfig>`) where it makes sense; provide detailed Azure app registration instructions, preferably as a step-by-step `az` CLI script.
+
+### Task 16: Final-review residual fixes
+
+- Rotation must not hold the global gate through hanging network fetches. In `SlotService`: every `fetcher.EnsureAsync` call runs under a linked CTS with a **20 s** per-fetch timeout; `OperationCanceledException` when the service token is not cancelled counts as a failed fetch (null). In `ChooseAsync`, after the first fetch that fails for a network reason (`GraphUnavailableException` / timeout) skip directly to the cache fallback. `ExcludeAsync` records the exclusion in the store **before** waiting for the gate (store is thread-safe), and any poll for a slot whose current photo is excluded returns without that photo even while another rotation holds the gate (fast path checks exclusion without the gate). Tests: hanging fake Graph (never completes) → a rotation finishes within the timeout budget using the cache fallback; exclude while a rotation is stuck → the next `/current` for that slot does not return the excluded photo within 1 s.
+- `IndexStore` migration: detect the `slots.provisional` column via `pragma_table_info` and run the ALTER + `user_version` write in one transaction; opening a DB whose `user_version` was reset to 1 but already has the column must not fail. Test.
+- `install.sh`: build/copy into `"$LIB_DIR.new"` (same guard), then replace `LIB_DIR` atomically (`rm -rf` old, `mv` new); a failed publish leaves the old install intact. Dry-run output updated.
+- `ImageFetcher`: if the content download throws `GraphUnavailableException` after a usable-but-small thumbnail was obtained, use the thumbnail. Test.
+- Prefetch: strictly at most one in flight per slot (a rotation-started prefetch supersedes or waits for the older one; no two concurrent prefetches for the same slot). Test.
+
+### Task 17: Live config reload (`IOptionsMonitor<AppConfig>`)
+
+- Register `AppConfig` with the options system backed by the existing, tested `ConfigStore.Load` (defaults for missing keys, clear errors) — do **not** use `ConfigurationBinder` (array binding appends to default arrays). Provide change notifications with an `IOptionsChangeTokenSource<AppConfig>` from a `PhysicalFileProvider` watching `config.json` in the config dir (create the dir 0700 if missing). Debounce bursts (editors write several times) by ~500 ms.
+- Invalid JSON on reload: log one clear error and keep the last good config (never crash, never fall back to defaults silently).
+- Consumers read `IOptionsMonitor<AppConfig>.CurrentValue` (no captured copies): `SlotService` (rules, on-this-day probability, cache cap via `ImageCache`), `IndexerWorker` (root path, poll interval), `/status`.
+- `RootPath` change → `IndexerWorker` wakes immediately (Indexer already does a full resync on root change). `DeltaPollMinutes` change → takes effect on the next wait (wake the loop). `CacheCapBytes` change → `ImageCache` uses the new cap at next evict. Rules change → eligible cache invalidated (rules are part of its key already).
+- `ClientId` change → the token provider is rebuilt: introduce `ReloadingTokenProvider : ITokenProvider, IDisposable` that owns the current `MsalTokenProvider`, recreates it when `ClientId` changes, and forwards calls; State reflects the current inner provider.
+- Sign-in made by the `login` CLI process must be picked up without restart: in `NotSignedIn` state, `MsalTokenProvider.GetAccessTokenAsync` re-reads accounts from the (shared, keyring-backed) cache at most once per 60 s. Test with the existing cache seam.
+- `Port` change → cannot rebind live: log a warning "Port change requires `systemctl --user restart onedrive-wallpaper`" and keep serving on the old port; `/status` exposes `restartRequired: true`.
+- `login` no longer restarts the service; it saves config and, if the service is reachable, calls `POST /reindex` only when the root folder changed. README updated (config section: edits apply live except `port`).
+- Tests: change file → monitor value updates (use a temp dir; await change with timeout); invalid JSON keeps last good; ClientId change swaps provider; root change triggers full sync; port change sets restartRequired.
+
+### Task 18: Azure app registration — script and detailed docs
+
+- `scripts/create-azure-app.sh` (bash, `set -euo pipefail`, shellcheck-clean, SPDX header), using the Azure CLI:
+  1. Checks `az` is installed and logged in (`az account show`); otherwise prints how to `az login` — including that a personal Microsoft account needs an Entra tenant (`az login --allow-no-subscriptions`, and how to get a free tenant).
+  2. Creates (or reuses by display name, idempotent) an app registration "OneDrive Photos Wallpaper (<hostname>)" with sign-in audience **personal Microsoft accounts only**, public client flows enabled (`isFallbackPublicClient: true`), `api.requestedAccessTokenVersion = 2` (required for personal-account audience), and the native-client redirect URI `https://login.microsoftonline.com/common/oauth2/nativeclient`.
+  3. Adds delegated Microsoft Graph permissions `Files.Read` and `offline_access`, resolving the permission ids at runtime from the Graph service principal (`az ad sp show --id 00000003-0000-0000-c000-000000000000`) rather than hard-coding them. No admin consent (personal accounts consent at sign-in).
+  4. Prints the Application (client) ID and, with `--write-config`, merges `clientId` into `~/.config/onedrive-wallpaper/config.json` (preserving other keys; uses `jq` if available, else python3) — never prints or stores secrets (none are created).
+  5. `--delete` removes the app registration it created (by display name), with confirmation.
+  6. `--dry-run` prints the `az` commands without running them.
+- Verify every `az` subcommand and flag against current Azure CLI docs (Microsoft Learn) and `az ad app create --help` on the local CLI (2.94.0) — do not rely on memory. Run the script in `--dry-run` locally; do not create a real app registration (the user runs it).
+- README: replace the registration section with (a) "Quick setup: `scripts/create-azure-app.sh --write-config`" and (b) a detailed manual portal walkthrough (every click/field: tenant creation, App registrations → New registration, supported account types = "Personal Microsoft accounts only", Authentication → "Allow public client flows" = Yes, redirect URI, Manifest `requestedAccessTokenVersion: 2` if the portal requires it, API permissions → Microsoft Graph → Delegated → Files.Read + offline_access, copy client ID), plus troubleshooting for common sign-in errors (AADSTS50020 / AADSTS700016 / unauthorized_client "public client flows not enabled" / AADSTS9002346 personal-accounts-only).
+- CI: shellcheck covers the new script.
