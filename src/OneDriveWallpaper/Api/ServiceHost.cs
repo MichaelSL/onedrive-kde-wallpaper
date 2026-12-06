@@ -46,6 +46,8 @@ public static class ServiceHost
         builder.Logging.ClearProviders();
         // journald adds its own timestamps.
         builder.Logging.AddSimpleConsole(o => o.SingleLine = true);
+        // Each screen polls every ~15 s; per-request Info lines would flood the journal (~100k lines/day).
+        builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
 
         builder.WebHost.ConfigureKestrel(o => o.AddServerHeader = false);
         builder.WebHost.UseUrls(string.Create(CultureInfo.InvariantCulture, $"http://127.0.0.1:{port}"));
