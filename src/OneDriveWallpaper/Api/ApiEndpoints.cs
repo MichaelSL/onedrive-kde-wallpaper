@@ -19,7 +19,8 @@ public sealed record StatusResponse(
     int ExcludedCount,
     DateTimeOffset? LastSync,
     string? LastError,
-    IReadOnlyList<SlotStatus> Slots);
+    IReadOnlyList<SlotStatus> Slots,
+    bool RestartRequired = false);
 
 public sealed record ResetResponse(int Reset);
 
@@ -54,13 +55,14 @@ internal static class ApiEndpoints
             return next(ctx);
         });
 
-        app.MapGet("/status", (ServiceDeps d, IndexerWorker worker, SlotService slotService) =>
+        app.MapGet("/status", (ServiceDeps d, IndexerWorker worker, SlotService slotService, ConfigReactions reactions) =>
         {
             var (indexed, excluded) = d.Store.GetCounts();
             var eligible = slotService.EligibleCount();
             var slots = d.Store.GetSlots().Select(s => new SlotStatus(s.Id, s.CurrentPhoto, s.LastSeen)).ToList();
-            return new StatusResponse(VersionInfo.Display, d.Tokens.State.ToString(), d.Config.RootPath, worker.IsIndexing,
-                indexed, eligible, excluded, worker.LastSync, worker.LastError, slots);
+            return new StatusResponse(VersionInfo.Display, d.Tokens.State.ToString(), d.Config.CurrentValue.RootPath,
+                worker.IsIndexing, indexed, eligible, excluded, worker.LastSync, worker.LastError, slots,
+                reactions.RestartRequired);
         });
 
         app.MapGet("/slot/{slotId}/current", async (string slotId, HttpRequest req, SlotService slots, CancellationToken ct) =>

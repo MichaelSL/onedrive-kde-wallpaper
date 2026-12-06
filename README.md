@@ -56,7 +56,7 @@ To remove everything, run `./uninstall.sh`; add `--purge` to also sign out and d
 onedrive-wallpaper login
 ```
 
-It asks for the client ID from the registration above, prints a device-code URL and code to open in a browser, then asks for the OneDrive folder holding your photos (for example `Pictures/Camera Roll`). If the service is running, it is restarted so it starts indexing; otherwise start it with `systemctl --user start onedrive-wallpaper`.
+It asks for the client ID from the registration above, prints a device-code URL and code to open in a browser, then asks for the OneDrive folder holding your photos (for example `Pictures/Camera Roll`). The running service picks up the sign-in and the folder by itself (within about a minute) and starts indexing; if it is not running, start it with `systemctl --user start onedrive-wallpaper`.
 
 ## Choose the wallpaper per screen
 
@@ -73,7 +73,7 @@ Right-click the desktop for **Next photo** and **Never show this photo again**. 
 
 ## Configuration
 
-The service reads `$XDG_CONFIG_HOME/onedrive-wallpaper/config.json` (default `~/.config/onedrive-wallpaper/config.json`). Keys are camelCase, as `login` writes them: it sets `clientId` and `rootPath`; the rest are optional. After editing, run `systemctl --user restart onedrive-wallpaper`.
+The service reads `$XDG_CONFIG_HOME/onedrive-wallpaper/config.json` (default `~/.config/onedrive-wallpaper/config.json`). Keys are camelCase, as `login` writes them: it sets `clientId` and `rootPath`; the rest are optional. The running service applies edits automatically within a second, except `port`: after changing it, run `systemctl --user restart onedrive-wallpaper` (`onedrive-wallpaper status` and the plugin settings say so until you do). If an edit leaves the file invalid, the service logs one error and keeps the previous settings until the file is fixed.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -123,9 +123,9 @@ onedrive-wallpaper --version               print the version (YYYY.MM.DD.N)
 - **Service not running** (exit code 3, or the plugin status says so): `systemctl --user start onedrive-wallpaper`, then check the logs with `journalctl --user -u onedrive-wallpaper`.
 - **Keyring locked** (exit code 5): unlock your desktop keyring (KWallet or GNOME Keyring) and retry. The token is never stored anywhere else.
 - **Not signed in**: run `onedrive-wallpaper login`.
-- **No photos appear**: run `onedrive-wallpaper status` to see how many photos are indexed and eligible. Loosen `minLongEdgePx`, set `requireCameraInfo` to `false`, or check `rootPath`, then restart the service.
+- **No photos appear**: run `onedrive-wallpaper status` to see how many photos are indexed and eligible. Loosen `minLongEdgePx`, set `requireCameraInfo` to `false`, or check `rootPath`; changes apply without a restart.
 - **Two screens show the same photo**: their settings share one slot (for example after copying wallpaper settings between screens). Open the wallpaper settings of one screen, click **Use a new slot for this screen**, then **Apply**.
-- **Changed `port`**: set the same port in the plugin settings.
+- **Changed `port`**: restart the service (`systemctl --user restart onedrive-wallpaper`) and set the same port in the plugin settings.
 - **Service exits with status 78**: `config.json` is invalid; `journalctl --user -u onedrive-wallpaper` shows the error. Fix the file, then `systemctl --user restart onedrive-wallpaper`.
 
 ## Privacy

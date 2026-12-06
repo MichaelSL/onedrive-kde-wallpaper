@@ -31,6 +31,7 @@ public sealed class ApiTests : IAsyncLifetime
     // 12:00 in Berlin.
     private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 12, 5, 11, 0, 0, TimeSpan.Zero));
     private AppConfig _config = new() { RootPath = "Pictures" };
+    private TestOptionsMonitor<AppConfig> _monitor = null!;
     private WebApplication? _app;
     private HttpClient _http = null!;
 
@@ -64,7 +65,8 @@ public sealed class ApiTests : IAsyncLifetime
         _graph.On(null, new DeltaPage([RootEntry(), .. photos], null, "d1"));
         foreach (var p in photos) _graph.Thumbnails[p.Id] = Thumb;
 
-        var deps = new ServiceDeps(_config, _store, _graph, _tokens, _time, TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin"),
+        _monitor = new TestOptionsMonitor<AppConfig>(_config);
+        var deps = new ServiceDeps(_monitor, _store, _graph, _tokens, _time, TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin"),
             new FixedRandom(), Path.Combine(_root, "cache"));
         _app = ServiceHost.Build(deps, b => b.WebHost.UseTestServer());
         await _app.StartAsync();
@@ -93,7 +95,7 @@ public sealed class ApiTests : IAsyncLifetime
     public void Production_host_binds_loopback_only()
     {
         string? urls = null;
-        var deps = new ServiceDeps(_config with { Port = 12345 }, _store, _graph, _tokens, _time, TimeZoneInfo.Utc,
+        var deps = new ServiceDeps(new TestOptionsMonitor<AppConfig>(_config with { Port = 12345 }), _store, _graph, _tokens, _time, TimeZoneInfo.Utc,
             new FixedRandom(), Path.Combine(_root, "cache"));
         _app = ServiceHost.Build(deps, b => urls = b.WebHost.GetSetting(WebHostDefaults.ServerUrlsKey));
         Assert.Equal("http://127.0.0.1:12345", urls);
@@ -103,7 +105,7 @@ public sealed class ApiTests : IAsyncLifetime
     public async Task Kestrel_serves_on_loopback_without_server_header()
     {
         _tokens.State = AuthState.NotSignedIn; // no sync needed
-        var deps = new ServiceDeps(_config with { Port = 0 }, _store, _graph, _tokens, _time, TimeZoneInfo.Utc,
+        var deps = new ServiceDeps(new TestOptionsMonitor<AppConfig>(_config with { Port = 0 }), _store, _graph, _tokens, _time, TimeZoneInfo.Utc,
             new FixedRandom(), Path.Combine(_root, "cache"));
         _app = ServiceHost.Build(deps);
         await _app.StartAsync();
@@ -387,6 +389,76 @@ public sealed class ApiTests : IAsyncLifetime
         Assert.Equal([null, null], _graph.DeltaRequests);
         Assert.Null(worker.LastError);
         Assert.Single(_store.GetCandidates());
+    }
+
+    [Fact]
+    public async Task Root_path_change_wakes_worker_for_a_full_sync_of_the_new_root()
+    {
+        var worker = await StartAsync(Photo("a"));
+        Assert.Equal([null], _graph.DeltaRequests);
+
+        // The new folder has a different id: the indexer starts over (null link) instead of polling "d1".
+        _graph.ResolvedId = "other";
+        _graph.Replace(null, new DeltaPage([new DeltaEntry("other", "Other", null, true, false, null), Photo("b")], null, "d9"));
+        _graph.Thumbnails["b"] = Thumb;
+        _monitor.Set(_config with { RootPath = "Other" });
+        await worker.WaitForCyclesAsync(2).WaitAsync(Timeout);
+
+        Assert.Equal([null, null], _graph.DeltaRequests);
+        Assert.Null(worker.LastError);
+        Assert.Equal("Other", (await GetJson("/status")).GetProperty("rootPath").GetString());
+    }
+
+    [Fact]
+    public async Task Root_path_set_while_blocked_syncs_immediately()
+    {
+        _config = _config with { RootPath = null };
+        var worker = await StartAsync(Photo("a"));
+        Assert.Equal("no root folder configured", worker.LastError);
+
+        _monitor.Set(_config with { RootPath = "Pictures" });
+        await worker.WaitForCyclesAsync(2).WaitAsync(Timeout);
+
+        Assert.Equal([null], _graph.DeltaRequests);
+        Assert.Null(worker.LastError);
+    }
+
+    [Fact]
+    public async Task Poll_interval_change_applies_to_the_next_wait()
+    {
+        var worker = await StartAsync(Photo("a"));
+        _graph.On("d1", new DeltaPage([], null, "d1"));
+
+        _monitor.Set(_config with { DeltaPollMinutes = 5 });
+        await worker.WaitForCyclesAsync(2).WaitAsync(Timeout);
+        var polls = _graph.DeltaRequests.Count;
+
+        _time.Advance(TimeSpan.FromMinutes(5));
+        await worker.WaitForCyclesAsync(3).WaitAsync(Timeout);
+        Assert.Equal(polls + 1, _graph.DeltaRequests.Count);
+    }
+
+    [Fact]
+    public async Task Port_change_sets_restart_required_until_reverted()
+    {
+        await StartAsync(Photo("a"));
+        Assert.False((await GetJson("/status")).GetProperty("restartRequired").GetBoolean());
+
+        _monitor.Set(_config with { Port = 50000 });
+        Assert.True((await GetJson("/status")).GetProperty("restartRequired").GetBoolean());
+
+        _monitor.Set(_config);
+        Assert.False((await GetJson("/status")).GetProperty("restartRequired").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Rule_changes_apply_without_restart()
+    {
+        await StartAsync(Photo("a"), Photo("nocam", camera: false));
+        Assert.Equal(1, (await GetJson("/status")).GetProperty("eligibleCount").GetInt32());
+
+        _monitor.Set(_config with { RequireCameraInfo = false });
+        Assert.Equal(2, (await GetJson("/status")).GetProperty("eligibleCount").GetInt32());
     }
 
     [Fact]

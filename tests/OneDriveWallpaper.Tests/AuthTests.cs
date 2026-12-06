@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Microsoft.Identity.Client;
 using Microsoft.Identity.Client.Extensions.Msal;
 using OneDriveWallpaper.Auth;
+using OneDriveWallpaper.Config;
+using OneDriveWallpaper.Tests.Fakes;
 using Xunit;
 
 namespace OneDriveWallpaper.Tests;
@@ -74,5 +77,142 @@ public class AuthTests
         Assert.Null(await provider.GetAccessTokenAsync(CancellationToken.None));
         Assert.Equal(AuthState.KeyringLocked, provider.State);
         await Assert.ThrowsAsync<InvalidOperationException>(provider.LogoutAsync);
+    }
+
+    /// <summary>Stands in for the keyring: every cache access reloads <see cref="Blob"/> (as MsalCacheHelper does).</summary>
+    private sealed class SharedCacheBinding : ICacheBinding
+    {
+        public byte[]? Blob { get; set; }
+        public int Reads { get; private set; }
+
+        public void VerifyPersistence()
+        {
+        }
+
+        public void RegisterCache(ITokenCache cache) => cache.SetBeforeAccess(args =>
+        {
+            Reads++;
+            args.TokenCache.DeserializeMsalV3(Blob, shouldClearExistingCache: true);
+        });
+    }
+
+    /// <summary>
+    /// A token cache as written by another process's device-code sign-in: account, refresh token and a valid access
+    /// token (realm "consumers", as MSAL looks it up for the consumers authority), so no network is needed.
+    /// </summary>
+    private static byte[] SignedInCache(string clientId)
+    {
+        const string Tenant = "9188040d-6c67-4c5b-b112-36a304b66dad";
+        const string Home = "uid." + Tenant;
+        const string Env = "login.microsoftonline.com";
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var exp = now + 3600;
+        var json = $$"""
+            {
+              "Account": {
+                "{{Home}}-{{Env}}-{{Tenant}}": {
+                  "home_account_id": "{{Home}}", "environment": "{{Env}}", "realm": "{{Tenant}}",
+                  "local_account_id": "uid", "username": "user@example.com", "authority_type": "MSSTS"
+                }
+              },
+              "AccessToken": {
+                "{{Home}}-{{Env}}-accesstoken-{{clientId}}-consumers-files.read": {
+                  "home_account_id": "{{Home}}", "environment": "{{Env}}", "client_id": "{{clientId}}",
+                  "secret": "fresh-token", "credential_type": "AccessToken", "realm": "consumers", "target": "Files.Read",
+                  "cached_at": "{{now}}", "expires_on": "{{exp}}", "extended_expires_on": "{{exp}}", "token_type": "Bearer"
+                }
+              },
+              "RefreshToken": {
+                "{{Home}}-{{Env}}-refreshtoken-{{clientId}}--": {
+                  "home_account_id": "{{Home}}", "environment": "{{Env}}", "client_id": "{{clientId}}",
+                  "secret": "refresh", "credential_type": "RefreshToken"
+                }
+              },
+              "IdToken": {},
+              "AppMetadata": {}
+            }
+            """;
+        return Encoding.UTF8.GetBytes(json);
+    }
+
+    /// <summary>Fails every MSAL HTTP request, so a test can never reach Microsoft's endpoints.</summary>
+    private sealed class OfflineHttpFactory : IMsalHttpClientFactory
+    {
+        public HttpClient GetHttpClient() => new(new OfflineHandler());
+
+        private sealed class OfflineHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+                throw new HttpRequestException("offline test: " + request.RequestUri);
+        }
+    }
+
+    [Fact]
+    public async Task Not_signed_in_rechecks_shared_cache_at_most_once_per_minute()
+    {
+        var time = new FakeTimeProvider();
+        var binding = new SharedCacheBinding();
+        var provider = await MsalTokenProvider.CreateAsync(
+            "client-id", time, NullLogger.Instance, Path.GetTempPath(), _ => Task.FromResult<ICacheBinding>(binding),
+            b => b.WithHttpClientFactory(new OfflineHttpFactory()));
+        Assert.Equal(AuthState.NotSignedIn, provider.State);
+        var reads = binding.Reads;
+
+        // Another process (the login CLI) signs in.
+        binding.Blob = SignedInCache("client-id");
+        time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Null(await provider.GetAccessTokenAsync(CancellationToken.None));
+        Assert.Equal(reads, binding.Reads); // throttled: no keyring access
+        Assert.Equal(AuthState.NotSignedIn, provider.State);
+
+        time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal("fresh-token", await provider.GetAccessTokenAsync(CancellationToken.None)); // served from the cache
+        Assert.Equal(AuthState.SignedIn, provider.State);
+    }
+
+    [Fact]
+    public async Task Reloading_provider_rebuilds_inner_provider_when_client_id_changes()
+    {
+        var config = new TestOptionsMonitor<AppConfig>(new AppConfig { ClientId = "a" });
+        var created = new List<string?>();
+        Task<ITokenProvider> Create(string? id)
+        {
+            created.Add(id);
+            return Task.FromResult<ITokenProvider>(new FakeTokenProvider(
+                token: "token-" + id, state: id is null ? AuthState.NotConfigured : AuthState.SignedIn));
+        }
+
+        using var provider = await ReloadingTokenProvider.CreateAsync(config, Create, NullLogger.Instance);
+        Assert.Equal(AuthState.SignedIn, provider.State);
+        Assert.Equal("token-a", await provider.GetAccessTokenAsync(CancellationToken.None));
+
+        // Unrelated edits keep the provider.
+        config.Set(config.CurrentValue with { RootPath = "Pictures" });
+        await provider.PendingSwap;
+        Assert.Equal(["a"], created);
+
+        config.Set(config.CurrentValue with { ClientId = "b" });
+        await provider.PendingSwap;
+        Assert.Equal(["a", "b"], created);
+        Assert.Equal("token-b", await provider.GetAccessTokenAsync(CancellationToken.None));
+
+        config.Set(config.CurrentValue with { ClientId = null });
+        await provider.PendingSwap;
+        Assert.Equal(AuthState.NotConfigured, provider.State);
+    }
+
+    [Fact]
+    public async Task Reloading_provider_keeps_current_provider_when_rebuild_fails()
+    {
+        var config = new TestOptionsMonitor<AppConfig>(new AppConfig { ClientId = "a" });
+        Task<ITokenProvider> Create(string? id) => id == "a"
+            ? Task.FromResult<ITokenProvider>(new FakeTokenProvider("token-a"))
+            : Task.FromException<ITokenProvider>(new InvalidOperationException("boom"));
+
+        using var provider = await ReloadingTokenProvider.CreateAsync(config, Create, NullLogger.Instance);
+        config.Set(new AppConfig { ClientId = "b" });
+        await provider.PendingSwap;
+
+        Assert.Equal("token-a", await provider.GetAccessTokenAsync(CancellationToken.None));
     }
 }

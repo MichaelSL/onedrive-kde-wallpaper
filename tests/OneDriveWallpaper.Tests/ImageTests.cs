@@ -318,6 +318,26 @@ public sealed class ImageTests : IDisposable
     }
 
     [Fact]
+    public void Evict_uses_the_current_cap()
+    {
+        long cap = 300;
+        var cache = new ImageCache(_dir, _store, () => cap, _time);
+        var bytes = new byte[100];
+        for (var id = 1; id <= 3; id++)
+        {
+            cache.Put(id, 10, 10, bytes);
+            _time.Advance(TimeSpan.FromMinutes(1));
+        }
+        cache.Evict(new HashSet<long>());
+        Assert.Equal(3, cache.All().Count);
+
+        cap = 100; // config reload lowers the cap
+        cache.Evict(new HashSet<long>());
+
+        Assert.Equal([3L], cache.All().Select(r => r.PhotoId).ToArray());
+    }
+
+    [Fact]
     public void TryGet_refreshes_last_access_so_it_survives_eviction()
     {
         var cache = NewCache(cap: 200);

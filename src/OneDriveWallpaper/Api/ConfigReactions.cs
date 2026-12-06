@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using OneDriveWallpaper.Config;
+
+namespace OneDriveWallpaper.Api;
+
+/// <summary>
+/// The config changes that reading <see cref="IOptionsMonitor{TOptions}.CurrentValue"/> alone does not cover: wakes the
+/// indexer when the root folder or poll interval changes, and flags a port change (the listener cannot be rebound).
+/// </summary>
+public sealed class ConfigReactions : IDisposable
+{
+    private readonly IndexerWorker _worker;
+    private readonly int _boundPort;
+    private readonly ILogger _log;
+    private readonly IDisposable? _subscription;
+    private readonly object _lock = new();
+    private AppConfig _last;
+    private volatile bool _restartRequired;
+
+    public ConfigReactions(IOptionsMonitor<AppConfig> config, IndexerWorker worker, int boundPort, ILogger<ConfigReactions> log)
+    {
+        _worker = worker;
+        _boundPort = boundPort;
+        _log = log;
+        _last = config.CurrentValue;
+        _subscription = config.OnChange(Apply);
+    }
+
+    /// <summary>The configured port differs from the one the service listens on.</summary>
+    public bool RestartRequired => _restartRequired;
+
+    private void Apply(AppConfig next)
+    {
+        AppConfig previous;
+        bool wasRestartRequired;
+        bool restartRequired;
+        lock (_lock)
+        {
+            previous = _last;
+            _last = next;
+            wasRestartRequired = _restartRequired;
+            _restartRequired = restartRequired = next.Port != _boundPort;
+        }
+
+        if (restartRequired && !wasRestartRequired)
+            _log.LogWarning(
+                "Port change requires `systemctl --user restart onedrive-wallpaper`; still serving on port {Port}.", _boundPort);
+
+        if (previous.RootPath != next.RootPath || previous.DeltaPollMinutes != next.DeltaPollMinutes) _worker.Wake();
+    }
+
+    public void Dispose() => _subscription?.Dispose();
+}

@@ -51,6 +51,18 @@ public sealed class IndexerWorker(
     }
 
     /// <summary>
+    /// Runs the loop now (or right after a running sync) instead of at the end of the current wait, e.g. after the
+    /// root folder or poll interval changed. A changed root is fully resynced by the indexer.
+    /// </summary>
+    public void Wake()
+    {
+        lock (_lock)
+        {
+            if (_wake.CurrentCount == 0) _wake.Release();
+        }
+    }
+
+    /// <summary>
     /// Test hook: completes once <paramref name="count"/> iterations have finished and the loop's next wait is armed
     /// (so advancing a fake clock afterwards reliably fires it).
     /// </summary>

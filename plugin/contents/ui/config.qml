@@ -73,6 +73,14 @@ Kirigami.FormLayout {
             return i18n("Service not running — systemctl --user start onedrive-wallpaper");
         }
         const s = root.serviceStatus;
+        const text = root.authText(s);
+        if (s.restartRequired) {
+            return text + "\n" + i18n("Restart required: systemctl --user restart onedrive-wallpaper");
+        }
+        return text;
+    }
+
+    function authText(s) {
         switch (s.authState) {
         case "SignedIn":
             if (s.indexing) {

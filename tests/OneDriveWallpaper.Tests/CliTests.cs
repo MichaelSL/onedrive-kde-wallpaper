@@ -50,18 +50,16 @@ public sealed class CliTests
     private static string TempConfig() =>
         Path.Combine(Path.GetTempPath(), "odw-cli-" + Guid.NewGuid().ToString("N"), "config.json");
 
-    private static (CliEnv Env, StringWriter Out, StringWriter Err) MakeLoginEnv(FakeFlow flow, string input, string config, List<string>? processes = null)
+    private static (CliEnv Env, StringWriter Out, StringWriter Err) MakeLoginEnv(
+        FakeFlow flow, string input, string config, HttpMessageHandler? service = null)
     {
         var o = new StringWriter();
         var e = new StringWriter();
         var env = new CliEnv(
             new StringReader(input), o, e, new AppPaths(config, "/nonexistent/index.db", "/nonexistent/cache"),
-            _ => throw new InvalidOperationException("no api"),
-            (f, a, _) =>
-            {
-                processes?.Add(f + " " + string.Join(' ', a));
-                return Task.FromResult(0);
-            },
+            port => service is null
+                ? throw new InvalidOperationException("no api")
+                : new ServiceApiClient(new HttpClient(service) { BaseAddress = new Uri($"http://127.0.0.1:{port}") }),
             _ => Task.FromResult<ILoginFlow>(flow));
         return (env, o, e);
     }
@@ -74,7 +72,6 @@ public sealed class CliTests
         var env = new CliEnv(
             TextReader.Null, o, e, paths,
             _ => new ServiceApiClient(new HttpClient(handler) { BaseAddress = new Uri("http://127.0.0.1:47833") }),
-            (_, _, _) => throw new InvalidOperationException("no processes in tests"),
             _ => throw new InvalidOperationException("no login in tests"));
         return (env, o, e);
     }
@@ -268,19 +265,50 @@ public sealed class CliTests
     }
 
     [Fact]
-    public async Task Login_success_saves_folder_and_restarts_active_service()
+    public async Task Login_with_new_folder_saves_it_and_asks_running_service_to_reindex()
     {
         var flow = new FakeFlow();
         var config = TempConfig();
-        var processes = new List<string>();
-        var (env, o, _) = MakeLoginEnv(flow, "client-id\nPictures/Camera Roll\n", config, processes);
+        var service = new StubHttpHandler().Enqueue(_ => new HttpResponseMessage(HttpStatusCode.Accepted));
+        var (env, o, _) = MakeLoginEnv(flow, "client-id\nPictures/Camera Roll\n", config, service);
 
         Assert.Equal(0, await Run(env, "login"));
         var saved = new ConfigStore(config).Load();
         Assert.Equal("Pictures/Camera Roll", saved.RootPath);
         Assert.Equal("client-id", saved.ClientId);
-        Assert.Contains("systemctl --user restart onedrive-wallpaper", processes);
-        Assert.Contains("restarted", o.ToString());
+        var request = Assert.Single(service.Requests);
+        Assert.Equal(HttpMethod.Post, request.Method);
+        Assert.Equal("/reindex", request.Uri.AbsolutePath);
+        Assert.Contains("applies changes automatically", o.ToString());
+        Assert.DoesNotContain("restart", o.ToString());
+    }
+
+    [Fact]
+    public async Task Login_with_unchanged_folder_does_not_reindex()
+    {
+        var flow = new FakeFlow();
+        var config = TempConfig();
+        new ConfigStore(config).Save(new AppConfig { ClientId = "client-id", RootPath = "Pictures" });
+        var service = new StubHttpHandler();
+        var (env, o, _) = MakeLoginEnv(flow, "\n", config, service);
+
+        Assert.Equal(0, await Run(env, "login"));
+        Assert.Equal("Pictures", new ConfigStore(config).Load().RootPath);
+        Assert.Empty(service.Requests);
+        Assert.Contains("applies changes automatically", o.ToString());
+    }
+
+    [Fact]
+    public async Task Login_succeeds_when_service_is_not_running()
+    {
+        var flow = new FakeFlow();
+        var config = TempConfig();
+        var service = new StubHttpHandler().Enqueue(_ => throw new HttpRequestException("connection refused"));
+        var (env, o, _) = MakeLoginEnv(flow, "client-id\nPictures\n", config, service);
+
+        Assert.Equal(0, await Run(env, "login"));
+        Assert.Equal("Pictures", new ConfigStore(config).Load().RootPath);
+        Assert.Contains("systemctl --user start onedrive-wallpaper", o.ToString());
     }
 
     [Fact]

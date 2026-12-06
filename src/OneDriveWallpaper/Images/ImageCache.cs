@@ -22,11 +22,17 @@ public sealed class ImageCache
 
     private readonly string _dir;
     private readonly IndexStore _store;
-    private readonly long _cap;
+    private readonly Func<long> _cap;
     private readonly TimeProvider _time;
     private readonly object _lock = new();
 
     public ImageCache(string dir, IndexStore store, long capBytes, TimeProvider? time = null)
+        : this(dir, store, () => capBytes, time)
+    {
+    }
+
+    /// <summary><paramref name="capBytes"/> is read at every eviction, so a reloaded config applies at the next one.</summary>
+    public ImageCache(string dir, IndexStore store, Func<long> capBytes, TimeProvider? time = null)
     {
         _dir = dir;
         _store = store;
@@ -141,9 +147,10 @@ public sealed class ImageCache
             }
 
             var total = live.Sum(e => e.Bytes);
+            var cap = _cap();
             foreach (var e in live.OrderBy(e => e.LastAccess).ThenBy(e => e.File, StringComparer.Ordinal))
             {
-                if (total <= _cap) break;
+                if (total <= cap) break;
                 if (pinned.Contains(e.PhotoId)) continue;
                 TryDelete(System.IO.Path.Combine(_dir, e.File));
                 _store.DeleteCacheEntry(e.File);

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.CommandLine;
-using System.Diagnostics;
 using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -13,16 +12,12 @@ using OneDriveWallpaper.Picking;
 
 namespace OneDriveWallpaper.Cli;
 
-/// <summary>Runs an external program and returns its exit code (injectable so tests never call systemctl).</summary>
-public delegate Task<int> ProcessRunner(string fileName, IReadOnlyList<string> arguments, CancellationToken ct);
-
 public sealed record CliEnv(
     TextReader In,
     TextWriter Out,
     TextWriter Err,
     AppPaths Paths,
     Func<int, ServiceApiClient> Api,
-    ProcessRunner Run,
     Func<string, Task<ILoginFlow>> Login);
 
 /// <summary>Seam over MSAL + Graph used by <c>login</c>/<c>logout</c> so failures can be simulated offline.</summary>
@@ -80,7 +75,6 @@ public static class Commands
     public static CliEnv DefaultEnv() => new(
         Console.In, Console.Out, Console.Error, AppPaths.FromEnvironment(),
         port => new ServiceApiClient(new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") }),
-        RunProcessAsync,
         async clientId =>
         {
             var tokens = await MsalTokenProvider.CreateAsync(clientId, TimeProvider.System, NullLogger.Instance);
@@ -236,6 +230,11 @@ public static class Commands
             o.WriteLine($"Last error:  {s.LastError}");
         }
 
+        if (s.RestartRequired)
+        {
+            o.WriteLine($"Restart required: systemctl --user restart {ServiceName} (the port changed)");
+        }
+
         o.WriteLine("Slots:");
         foreach (var slot in s.Slots)
         {
@@ -265,12 +264,16 @@ public static class Commands
             var log = logs.CreateLogger("onedrive-wallpaper");
             AppPaths.EnsurePrivateDirectory(Path.GetDirectoryName(Path.GetFullPath(env.Paths.DatabaseFile))!);
             AppPaths.EnsurePrivateDirectory(env.Paths.CacheDir);
+            using var liveConfig = LiveConfig.Create(env.Paths.ConfigFile, config, TimeProvider.System, log);
             using var store = new IndexStore(env.Paths.DatabaseFile);
             using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
-            var tokens = await MsalTokenProvider.CreateAsync(config.ClientId, TimeProvider.System, log);
+            using var tokens = await ReloadingTokenProvider.CreateAsync(
+                liveConfig,
+                async clientId => await MsalTokenProvider.CreateAsync(clientId, TimeProvider.System, log),
+                log);
             var graph = new GraphClient(http, tokens);
             var deps = new ServiceDeps(
-                config, store, graph, tokens, TimeProvider.System, TimeZoneInfo.Local, new SystemRandom(), env.Paths.CacheDir);
+                liveConfig, store, graph, tokens, TimeProvider.System, TimeZoneInfo.Local, new SystemRandom(), env.Paths.CacheDir);
 
             await using var app = ServiceHost.Build(deps);
             log.LogInformation("onedrive-wallpaper {Version} listening on http://127.0.0.1:{Port}", VersionInfo.Display, config.Port);
@@ -368,15 +371,33 @@ public static class Commands
             store.Save(config with { RootPath = chosen });
             await env.Out.WriteLineAsync($"Signed in. Photo folder: {chosen}");
 
-            if (await env.Run("systemctl", ["--user", "is-active", "--quiet", ServiceName], ct) == 0)
+            // The service reloads config.json by itself; a new folder only needs a fresh index.
+            if (chosen != config.RootPath)
             {
-                await env.Run("systemctl", ["--user", "restart", ServiceName], ct);
-                await env.Out.WriteLineAsync("Service restarted.");
+                await RequestReindexAsync(env, config.Port, ct);
             }
 
+            await env.Out.WriteLineAsync("The running service applies changes automatically.");
             return ExitCodes.Ok;
         });
         return command;
+    }
+
+    private static async Task RequestReindexAsync(CliEnv env, int port, CancellationToken ct)
+    {
+        try
+        {
+            await env.Api(port).ReindexAsync(ct);
+            await env.Out.WriteLineAsync("Indexing the new folder.");
+        }
+        catch (Exception ex) when (ex is ServiceNotRunningException || (ex is TaskCanceledException && !ct.IsCancellationRequested))
+        {
+            await env.Out.WriteLineAsync($"Service not running. Start it with: systemctl --user start {ServiceName}");
+        }
+        catch (ServiceApiException ex)
+        {
+            await env.Err.WriteLineAsync($"Could not start reindexing: {ex.Message}");
+        }
     }
 
     private static Command Logout(CliEnv env)
@@ -429,30 +450,5 @@ public static class Commands
         await env.Out.WriteAsync(prompt);
         await env.Out.FlushAsync();
         return await env.In.ReadLineAsync();
-    }
-
-    private static async Task<int> RunProcessAsync(string fileName, IReadOnlyList<string> arguments, CancellationToken ct)
-    {
-        var info = new ProcessStartInfo(fileName) { RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var a in arguments)
-        {
-            info.ArgumentList.Add(a);
-        }
-
-        try
-        {
-            using var process = Process.Start(info);
-            if (process is null)
-            {
-                return -1;
-            }
-
-            await process.WaitForExitAsync(ct);
-            return process.ExitCode;
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            return -1;
-        }
     }
 }

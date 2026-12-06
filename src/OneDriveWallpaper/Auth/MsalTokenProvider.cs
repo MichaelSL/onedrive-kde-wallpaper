@@ -29,6 +29,7 @@ public sealed class MsalTokenProvider : ITokenProvider
     private ICacheBinding? _binding;
     private bool _cacheRegistered;
     private DateTimeOffset _lastVerifyAttempt;
+    private DateTimeOffset _lastAccountCheck;
 
     private MsalTokenProvider(
         IPublicClientApplication? app, TimeProvider time, ILogger log, string dataDir,
@@ -50,19 +51,21 @@ public sealed class MsalTokenProvider : ITokenProvider
             Path.GetDirectoryName(AppPaths.FromEnvironment().DatabaseFile)!,
             CreateKeyringCacheAsync);
 
+    /// <param name="configure">Test seam: adjusts the MSAL app (e.g. an offline HTTP factory).</param>
     internal static async Task<MsalTokenProvider> CreateAsync(
         string? clientId, TimeProvider time, ILogger log, string dataDir,
-        Func<string, Task<ICacheBinding>> cacheFactory)
+        Func<string, Task<ICacheBinding>> cacheFactory, Action<PublicClientApplicationBuilder>? configure = null)
     {
         if (string.IsNullOrWhiteSpace(clientId))
         {
             return new MsalTokenProvider(null, time, log, dataDir, cacheFactory);
         }
 
-        var app = PublicClientApplicationBuilder.Create(clientId)
+        var builder = PublicClientApplicationBuilder.Create(clientId)
             .WithAuthority(Authority)
-            .WithDefaultRedirectUri()
-            .Build();
+            .WithDefaultRedirectUri();
+        configure?.Invoke(builder);
+        var app = builder.Build();
         var provider = new MsalTokenProvider(app, time, log, dataDir, cacheFactory);
         await provider.EnsureCacheAsync(force: true);
         return provider;
@@ -84,9 +87,18 @@ public sealed class MsalTokenProvider : ITokenProvider
                 return null;
             }
 
+            // The login CLI signs in from another process into the shared keyring cache; look for its account
+            // at most once per interval instead of reading the keyring on every request.
+            var now = _time.GetUtcNow();
+            if (_state is AuthState.NotSignedIn && now - _lastAccountCheck < RetryInterval)
+            {
+                return null;
+            }
+
             List<IAccount> accounts;
             try
             {
+                _lastAccountCheck = now;
                 accounts = (await _app.GetAccountsAsync()).ToList();
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -232,6 +244,7 @@ public sealed class MsalTokenProvider : ITokenProvider
                 _cacheRegistered = true;
             }
 
+            _lastAccountCheck = now;
             var accounts = await _app.GetAccountsAsync();
             _state = accounts.Any() ? AuthState.SignedIn : AuthState.NotSignedIn;
         }
