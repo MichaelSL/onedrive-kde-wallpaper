@@ -28,6 +28,8 @@ jobs:
             echo "qmlformat $f"
             /usr/lib/qt6/bin/qmlformat "$f" > /dev/null
           done
+      - name: Shellcheck
+        run: shellcheck install.sh uninstall.sh
 
   gitleaks:
     runs-on: ubuntu-24.04

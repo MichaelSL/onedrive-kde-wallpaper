@@ -1,0 +1,12 @@
+[Unit]
+Description=OneDrive Photos wallpaper service
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/lib/onedrive-wallpaper/onedrive-wallpaper serve
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
