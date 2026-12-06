@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd" >
+  <kcfgfile name=""/>
+
+  <group name="General">
+    <entry name="SlotId" type="String">
+      <label>Identifier of this screen's slot in the OneDrive wallpaper service (generated on first use)</label>
+      <default></default>
+    </entry>
+    <entry name="IntervalMinutes" type="Int">
+      <label>Minutes between photo changes</label>
+      <default>1440</default>
+    </entry>
+    <entry name="FillMode" type="Int">
+      <label>0 - Scaled and cropped, 1 - Fit with blurred background</label>
+      <default>0</default>
+    </entry>
+    <entry name="ShowCaption" type="Bool">
+      <label>Show the date caption</label>
+      <default>true</default>
+    </entry>
+    <entry name="ServicePort" type="Int">
+      <label>Port of the local onedrive-wallpaper service</label>
+      <default>47833</default>
+    </entry>
+  </group>
+
+</kcfg>

@@ -1,0 +1,17 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Michael"
+            }
+        ],
+        "Description": "Photos from a OneDrive folder",
+        "Icon": "folder-cloud",
+        "Id": "io.github.michaelsl.onedrivephotos",
+        "License": "GPL-2.0-or-later",
+        "Name": "OneDrive Photos",
+        "Version": "0.0.0.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

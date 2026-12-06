@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import QtQuick
+import QtQuick.Controls as QQC2
+
+import org.kde.kirigami as Kirigami
+
+Kirigami.FormLayout {
+    id: root
+
+    property int cfg_IntervalMinutes
+    property int cfg_FillMode
+    property alias cfg_ShowCaption: showCaptionCheckBox.checked
+    property alias cfg_ServicePort: servicePortSpinBox.value
+
+    // Filled from GET /status; null while unknown or when the service is unreachable.
+    property var serviceStatus: null
+    property bool serviceReachable: false
+    readonly property int excludedCount: root.serviceStatus ? root.serviceStatus.excludedCount : 0
+
+    onCfg_IntervalMinutesChanged: intervalComboBox.currentIndex = intervalComboBox.indexOfValue(root.cfg_IntervalMinutes)
+    onCfg_FillModeChanged: fillModeComboBox.currentIndex = fillModeComboBox.indexOfValue(root.cfg_FillMode)
+    onCfg_ServicePortChanged: Qt.callLater(root.refreshStatus)
+    Component.onCompleted: root.refreshStatus()
+
+    function request(method, path, onDone) {
+        const xhr = new XMLHttpRequest();
+        xhr.onreadystatechange = () => {
+            if (xhr.readyState === XMLHttpRequest.DONE) {
+                onDone(xhr.status, xhr.responseText);
+            }
+        };
+        xhr.open(method, "http://127.0.0.1:" + root.cfg_ServicePort + path);
+        if (method !== "GET") {
+            xhr.setRequestHeader("X-OneDrive-Wallpaper", "1");
+        }
+        xhr.send();
+    }
+
+    function refreshStatus() {
+        root.request("GET", "/status", (status, body) => {
+            if (status !== 200) {
+                root.serviceReachable = false;
+                root.serviceStatus = null;
+                return;
+            }
+            try {
+                root.serviceStatus = JSON.parse(body);
+                root.serviceReachable = true;
+            } catch (e) {
+                root.serviceReachable = false;
+                root.serviceStatus = null;
+            }
+        });
+    }
+
+    function formatCount(n) {
+        return Number(n).toLocaleString(Qt.locale(), "f", 0);
+    }
+
+    function statusText() {
+        if (!root.serviceReachable || !root.serviceStatus) {
+            return i18n("Service not running — systemctl --user start onedrive-wallpaper");
+        }
+        const s = root.serviceStatus;
+        switch (s.authState) {
+        case "SignedIn":
+            return i18n("Signed in · %1 photos indexed · %2 eligible", root.formatCount(s.indexedCount), root.formatCount(s.eligibleCount));
+        case "KeyringLocked":
+            return i18n("Keyring locked — unlock your desktop keyring");
+        default:
+            return i18n("Not signed in — run onedrive-wallpaper login");
+        }
+    }
+
+    QQC2.ComboBox {
+        id: intervalComboBox
+        Kirigami.FormData.label: i18n("Change photo every:")
+        textRole: "text"
+        valueRole: "value"
+        model: [
+            {
+                "text": i18n("15 minutes"),
+                "value": 15
+            },
+            {
+                "text": i18n("1 hour"),
+                "value": 60
+            },
+            {
+                "text": i18n("6 hours"),
+                "value": 360
+            },
+            {
+                "text": i18n("1 day"),
+                "value": 1440
+            }
+        ]
+        Component.onCompleted: currentIndex = indexOfValue(root.cfg_IntervalMinutes)
+        onActivated: root.cfg_IntervalMinutes = currentValue
+    }
+
+    QQC2.ComboBox {
+        id: fillModeComboBox
+        Kirigami.FormData.label: i18n("Positioning:")
+        textRole: "text"
+        valueRole: "value"
+        model: [
+            {
+                "text": i18n("Scaled and cropped"),
+                "value": 0
+            },
+            {
+                "text": i18n("Fit with blurred background"),
+                "value": 1
+            }
+        ]
+        Component.onCompleted: currentIndex = indexOfValue(root.cfg_FillMode)
+        onActivated: root.cfg_FillMode = currentValue
+    }
+
+    QQC2.CheckBox {
+        id: showCaptionCheckBox
+        Kirigami.FormData.label: i18n("Caption:")
+        text: i18n("Show date caption")
+    }
+
+    QQC2.SpinBox {
+        id: servicePortSpinBox
+        Kirigami.FormData.label: i18n("Service port:")
+        from: 1024
+        to: 65535
+        editable: true
+        textFromValue: (value, locale) => String(value)
+        valueFromText: (text, locale) => parseInt(text, 10)
+    }
+
+    Kirigami.Separator {
+        Kirigami.FormData.isSection: true
+    }
+
+    QQC2.Label {
+        Kirigami.FormData.label: i18n("Status:")
+        text: root.statusText()
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+    }
+
+    QQC2.Button {
+        text: i18n("Reset excluded photos (%1)", root.formatCount(root.excludedCount))
+        icon.name: "edit-undo"
+        enabled: root.serviceReachable && root.excludedCount > 0
+        onClicked: root.request("POST", "/excluded/reset", () => root.refreshStatus())
+    }
+}

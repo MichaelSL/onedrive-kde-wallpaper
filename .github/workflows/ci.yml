@@ -16,6 +16,19 @@ jobs:
       - run: dotnet build --no-restore -c Release
       - run: dotnet test --no-build -c Release
 
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qt6-declarative-dev-tools shellcheck
+      # Ubuntu 24.04 ships Qt 6.4 without the Plasma modules, so CI only checks QML syntax.
+      - name: QML syntax check
+        run: |
+          for f in plugin/contents/ui/*.qml; do
+            echo "qmlformat $f"
+            /usr/lib/qt6/bin/qmlformat "$f" > /dev/null
+          done
+
   gitleaks:
     runs-on: ubuntu-24.04
     steps:
