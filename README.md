@@ -25,8 +25,10 @@ With the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) in
 ```sh
 az login --allow-no-subscriptions      # --allow-no-subscriptions: the tenant needs no Azure subscription
 scripts/create-azure-app.sh --write-config
-onedrive-wallpaper login               # signs in and asks for the photo folder
+onedrive-wallpaper login               # after Install below: signs in and asks for the photo folder
 ```
+
+The `login` command exists only once the service is installed (see [Install](#install) below), so install first or run it afterwards.
 
 The script creates the registration "OneDrive Photos Wallpaper (<hostname>)", adds the permissions (looking their ids up from Microsoft Graph), prints the **Application (client) ID**, and with `--write-config` stores it as `clientId` in `config.json` (other keys are kept). Running it again reuses the registration with that name and brings its settings up to date (its public-client redirect URIs are replaced by the native-client URI). Other options: `--name <display name>`, `--dry-run` (print the `az` commands without running them; needs no sign-in), `--delete` (remove the registration, asks first; `--yes` skips the question), `--help`.
 
@@ -106,7 +108,7 @@ Right-click the desktop for **Next photo** and **Never show this photo again**. 
 
 ## Configuration
 
-The service reads `$XDG_CONFIG_HOME/onedrive-wallpaper/config.json` (default `~/.config/onedrive-wallpaper/config.json`). Keys are camelCase, as `login` writes them: it sets `clientId` and `rootPath`; the rest are optional. The running service applies edits automatically within a second, except `port`: after changing it, run `systemctl --user restart onedrive-wallpaper` (`onedrive-wallpaper status` and the plugin settings say so until you do). If an edit leaves the file invalid, the service logs one error and keeps the previous settings until the file is fixed.
+The service reads `$XDG_CONFIG_HOME/onedrive-wallpaper/config.json` (default `~/.config/onedrive-wallpaper/config.json`). Keys are camelCase, as `login` writes them: it sets `clientId` and `rootPath`; the rest are optional. The running service applies edits automatically within a second, except `port`: after changing it, run `systemctl --user restart onedrive-wallpaper`. Until you do, the service keeps listening on the old port, so the CLI (which reads the new port) and the plugin (once pointed at it) report "Service not reachable on port N" and repeat that hint. If an edit leaves the file invalid, the service logs one error and keeps the previous settings until the file is fixed.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

@@ -8,7 +8,7 @@ namespace OneDriveWallpaper.Api;
 
 /// <summary>
 /// The config changes that reading <see cref="IOptionsMonitor{TOptions}.CurrentValue"/> alone does not cover: wakes the
-/// indexer when the root folder or poll interval changes or a new client id's token provider is ready, and flags a
+/// indexer (cancelling a sync of the old root) when the root folder or poll interval changes or a new client id's token provider is ready, and flags a
 /// port change (the listener cannot be rebound).
 /// </summary>
 public sealed class ConfigReactions : IDisposable
@@ -55,7 +55,8 @@ public sealed class ConfigReactions : IDisposable
             _log.LogWarning(
                 "Port change requires `systemctl --user restart onedrive-wallpaper`; still serving on port {Port}.", _boundPort);
 
-        if (previous.RootPath != next.RootPath || previous.DeltaPollMinutes != next.DeltaPollMinutes) _worker.Wake();
+        if (previous.RootPath != next.RootPath) _worker.RootChanged();
+        else if (previous.DeltaPollMinutes != next.DeltaPollMinutes) _worker.Wake();
     }
 
     public void Dispose()

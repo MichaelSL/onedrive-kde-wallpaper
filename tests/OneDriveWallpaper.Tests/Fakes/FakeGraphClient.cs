@@ -28,6 +28,9 @@ public sealed class FakeGraphClient : IGraphClient
     /// <summary>When set, every thumbnail request awaits this first (item id, request token), e.g. to hang or to count overlap.</summary>
     public Func<string, CancellationToken, Task>? OnThumbnail { get; set; }
 
+    /// <summary>When set, every delta request awaits this first (link, request token), e.g. to block a sync mid-flight.</summary>
+    public Func<string?, CancellationToken, Task>? OnDelta { get; set; }
+
     /// <summary>When set, content downloads throw this.</summary>
     public Exception? ContentError { get; set; }
 
@@ -53,13 +56,14 @@ public sealed class FakeGraphClient : IGraphClient
         return ResolveError is null ? Task.FromResult(ResolvedId) : Task.FromException<string>(ResolveError);
     }
 
-    public Task<DeltaPage> GetDeltaPageAsync(string? linkOrNull, string rootFolderId, CancellationToken ct)
+    public async Task<DeltaPage> GetDeltaPageAsync(string? linkOrNull, string rootFolderId, CancellationToken ct)
     {
         DeltaRequests.Add(linkOrNull);
+        if (OnDelta is { } hook) await hook(linkOrNull, ct);
         var key = linkOrNull ?? StartKey;
         if (!_pages.TryGetValue(key, out var q)) throw new InvalidOperationException($"No scripted page for link '{linkOrNull}'.");
         var next = q.Count > 1 ? q.Dequeue() : q.Peek();
-        return next is Exception ex ? Task.FromException<DeltaPage>(ex) : Task.FromResult((DeltaPage)next);
+        return next is Exception ex ? throw ex : (DeltaPage)next;
     }
 
     public async Task<byte[]?> GetThumbnailAsync(string itemId, int width, int height, CancellationToken ct)

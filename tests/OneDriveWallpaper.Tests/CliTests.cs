@@ -163,7 +163,9 @@ public sealed class CliTests
         var code = await Run(env, "reindex");
 
         Assert.Equal(3, code);
-        Assert.Contains("Service not running. Start it with: systemctl --user start onedrive-wallpaper", err.ToString());
+        Assert.Contains(
+            "Service not reachable on port 47833. Start it with: systemctl --user start onedrive-wallpaper — " +
+            "or, if you changed `port`, restart it: systemctl --user restart onedrive-wallpaper", err.ToString());
     }
 
     [Fact]
@@ -184,7 +186,7 @@ public sealed class CliTests
         var (env, _, err) = MakeEnv(handler);
 
         Assert.Equal(3, await Run(env, "status"));
-        Assert.Contains("Service not running", err.ToString());
+        Assert.Contains("Service not reachable on port 47833", err.ToString());
     }
 
     [Fact]
@@ -308,7 +310,35 @@ public sealed class CliTests
         Assert.Equal(0, await Run(env, "login"));
         Assert.Equal("Pictures", new ConfigStore(config).Load().RootPath);
         Assert.Contains("systemctl --user start onedrive-wallpaper", o.ToString());
+        Assert.Contains("systemctl --user restart onedrive-wallpaper", o.ToString());
         Assert.DoesNotContain("applies changes automatically", o.ToString());
+    }
+
+    [Fact]
+    public async Task Not_reachable_hint_names_the_configured_port_and_the_restart_case()
+    {
+        var config = TempConfig();
+        new ConfigStore(config).Save(new AppConfig { Port = 50123 });
+        var ports = new List<int>();
+        var o = new StringWriter();
+        var e = new StringWriter();
+        var env = new CliEnv(
+            TextReader.Null, o, e, new AppPaths(config, "/nonexistent/index.db", "/nonexistent/cache"),
+            port =>
+            {
+                ports.Add(port);
+                return new ServiceApiClient(new HttpClient(new StubHttpHandler().Enqueue(_ => throw new HttpRequestException("refused")))
+                    { BaseAddress = new Uri($"http://127.0.0.1:{port}") });
+            },
+            _ => throw new InvalidOperationException("no login in tests"));
+
+        Assert.Equal(3, await Run(env, "status"));
+
+        Assert.Equal([50123], ports);
+        Assert.Equal(
+            "Service not reachable on port 50123. Start it with: systemctl --user start onedrive-wallpaper — " +
+            "or, if you changed `port`, restart it: systemctl --user restart onedrive-wallpaper",
+            e.ToString().Trim());
     }
 
     [Fact]

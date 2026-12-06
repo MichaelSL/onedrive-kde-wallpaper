@@ -26,6 +26,7 @@ public sealed class IndexerWorker(
     private readonly object _lock = new();
     private readonly List<(long Count, TaskCompletionSource Tcs)> _cycleWaiters = [];
     private bool _fullRequested;
+    private CancellationTokenSource? _syncCts;
     private long _cycles;
     private volatile bool _indexing;
     private DateTimeOffset? _lastSync;
@@ -58,6 +59,20 @@ public sealed class IndexerWorker(
     {
         lock (_lock)
         {
+            if (_wake.CurrentCount == 0) _wake.Release();
+        }
+    }
+
+    /// <summary>
+    /// The root folder changed: cancels a sync that is running on the old root (it records no error) and wakes the loop
+    /// so the new root is synced right away.
+    /// </summary>
+    public void RootChanged()
+    {
+        lock (_lock)
+        {
+            try { _syncCts?.Cancel(); }
+            catch (ObjectDisposedException) { /* sync just finished */ }
             if (_wake.CurrentCount == 0) _wake.Release();
         }
     }
@@ -152,11 +167,14 @@ public sealed class IndexerWorker(
             _fullRequested = false;
         }
 
+        using var syncCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        lock (_lock) _syncCts = syncCts;
+        // Read after publishing the CTS: a root change from here on cancels this sync.
         var rootPath = config().RootPath!;
         _indexing = true;
         try
         {
-            await indexer.SyncAsync(rootPath, full, stoppingToken).ConfigureAwait(false);
+            await indexer.SyncAsync(rootPath, full, syncCts.Token).ConfigureAwait(false);
             lock (_lock)
             {
                 _lastSync = time.GetUtcNow();
@@ -167,6 +185,13 @@ public sealed class IndexerWorker(
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             return false;
+        }
+        catch (OperationCanceledException) when (syncCts.IsCancellationRequested)
+        {
+            // RootChanged(): not a failure. Keep a pending full reindex; the loop syncs the new root next.
+            if (full) lock (_lock) _fullRequested = true;
+            log.LogInformation("Photo folder changed, restarting index.");
+            return true;
         }
         catch (Exception ex)
         {
@@ -180,6 +205,7 @@ public sealed class IndexerWorker(
         }
         finally
         {
+            lock (_lock) _syncCts = null;
             _indexing = false;
         }
     }

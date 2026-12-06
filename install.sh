@@ -115,7 +115,9 @@ esac
 cat <<MSG
 
 Installed. Next steps:
-  1. Run: onedrive-wallpaper login
-  2. Open Desktop and Wallpaper settings and pick "OneDrive Photos"
+  1. Register an Azure app (once): scripts/create-azure-app.sh --write-config
+     (see the README, "Azure app registration")
+  2. Run: onedrive-wallpaper login
+  3. Open Desktop and Wallpaper settings and pick "OneDrive Photos"
      (plugin id: $PLUGIN_ID).
 MSG

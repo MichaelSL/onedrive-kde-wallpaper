@@ -70,7 +70,7 @@ Kirigami.FormLayout {
 
     function statusText() {
         if (!root.serviceReachable || !root.serviceStatus) {
-            return i18n("Service not running — systemctl --user start onedrive-wallpaper");
+            return i18n("Service not reachable on port %1. Start it with: systemctl --user start onedrive-wallpaper — or, if you changed `port`, restart it: systemctl --user restart onedrive-wallpaper", root.cfg_ServicePort);
         }
         const s = root.serviceStatus;
         const text = root.authText(s);

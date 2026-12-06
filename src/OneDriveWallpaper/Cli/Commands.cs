@@ -140,11 +140,16 @@ public static class Commands
         return command;
     }
 
+    internal static string NotReachableMessage(int port) =>
+        $"Service not reachable on port {port}. Start it with: systemctl --user start {ServiceName} — " +
+        $"or, if you changed `port`, restart it: systemctl --user restart {ServiceName}";
+
     private static async Task<int> RunAsync(CliEnv env, CancellationToken ct, Func<ServiceApiClient, Task<int>> body)
     {
+        var port = 0;
         try
         {
-            var port = LoadConfig(env).Port;
+            port = LoadConfig(env).Port;
             return await body(env.Api(port));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -153,13 +158,13 @@ public static class Commands
         }
         catch (ServiceNotRunningException)
         {
-            await env.Err.WriteLineAsync($"Service not running. Start it with: systemctl --user start {ServiceName}");
+            await env.Err.WriteLineAsync(NotReachableMessage(port));
             return ExitCodes.ServiceNotRunning;
         }
         catch (Exception ex) when (ex is TaskCanceledException && !ct.IsCancellationRequested)
         {
             // HttpClient timeout: the service is hung or gone.
-            await env.Err.WriteLineAsync($"Service not running. Start it with: systemctl --user start {ServiceName}");
+            await env.Err.WriteLineAsync(NotReachableMessage(port));
             return ExitCodes.ServiceNotRunning;
         }
         catch (System.Text.Json.JsonException)
@@ -374,7 +379,7 @@ public static class Commands
             // The service reloads config.json by itself (and resyncs a new root); only say whether it is running.
             await env.Out.WriteLineAsync(await IsServiceRunningAsync(env, config.Port, ct)
                 ? "The running service applies changes automatically."
-                : $"Start the service with: systemctl --user start {ServiceName}");
+                : NotReachableMessage(config.Port));
             return ExitCodes.Ok;
         });
         return command;
