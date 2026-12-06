@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using Microsoft.Extensions.Time.Testing;
 using OneDriveWallpaper.Config;
+using OneDriveWallpaper.Graph;
 using OneDriveWallpaper.Images;
 using OneDriveWallpaper.Index;
 using OneDriveWallpaper.Picking;
@@ -670,6 +671,54 @@ public sealed class SlotServiceTests : IDisposable
         Assert.False(stuck.IsCompleted);
         h.Svc.Dispose();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stuck.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task Missing_item_on_OneDrive_is_skipped_without_going_offline()
+    {
+        var store = NewStore();
+        Seed(store, 3);
+        var h = New(store);
+        Assert.NotNull(await h.Fetcher.EnsureAsync(3, 640, 480, CancellationToken.None)); // a cache fallback exists
+        // Photo 1 (the first pick) is stale: no thumbnail and its content is gone.
+        _graph.Thumbnails.Remove("i1");
+        _graph.OnThumbnail = (item, _) =>
+        {
+            if (item == "i1") _graph.ContentError = new GraphItemUnavailableException("404");
+            else _graph.ContentError = null;
+            return Task.CompletedTask;
+        };
+
+        var v = await Current(h, "a");
+
+        Assert.NotNull(v.PhotoId);
+        Assert.NotEqual(1, v.PhotoId);
+        Assert.Equal("ok", v.State);
+        Assert.False(store.GetSlot("a")!.Provisional);
+        await h.Svc.PendingPrefetch;
+    }
+
+    [Fact]
+    public async Task Photo_excluded_during_its_fetch_is_not_recorded_and_another_is_picked()
+    {
+        var store = NewStore();
+        Seed(store, 3);
+        var h = New(store);
+        var hold = new TaskCompletionSource();
+        _graph.HoldNextThumbnail = hold.Task;
+
+        var pending = Current(h, "a"); // the first pick is photo 1
+        await _graph.ThumbnailHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var exclude = h.Svc.ExcludeAsync(1, CancellationToken.None);
+        hold.SetResult();
+        var v = await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        await exclude.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.NotNull(v.PhotoId);
+        Assert.NotEqual(1, v.PhotoId);
+        Assert.Equal("ok", v.State);
+        Assert.Equal(v.PhotoId, store.GetSlot("a")!.CurrentPhoto);
+        await h.Svc.PendingPrefetch;
     }
 
     [Fact]

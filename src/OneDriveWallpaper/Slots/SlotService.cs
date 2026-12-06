@@ -171,19 +171,21 @@ public sealed class SlotService(
                 store.SaveSlot(row);
             }
 
+            // One network-failure budget for the whole poll: after one failed fetch the rest of it uses only the cache.
+            var fetch = new FetchState();
             if (row.CurrentPhoto is long current && row.ShownSince is { } since && !Rotation.IsDue(since, now, intervalMinutes, tz)
                 && store.GetCandidate(current) is { } candidate && EligibilityRules.From(config()).IsEligible(candidate))
             {
                 if (row.Provisional)
                 {
                     // An offline pick: replace it as soon as a fetch succeeds, keeping the shown day.
-                    if (await TryReplaceAsync(row, NewContext(), upgrade: true, ct).ConfigureAwait(false) is { } upgraded)
+                    if (await TryReplaceAsync(row, NewContext(fetch), upgrade: true, ct).ConfigureAwait(false) is { } upgraded)
                         return upgraded;
                     if (cache.TryGetAny(current) is { } any) return View(row, any, offline: true, candidate.TakenDate);
                 }
                 else
                 {
-                    var (r, offline) = await RenditionOfCurrentAsync(row, new FetchState(), ct).ConfigureAwait(false);
+                    var (r, offline) = await RenditionOfCurrentAsync(row, fetch, ct).ConfigureAwait(false);
                     if (r is not null)
                     {
                         if (row.NextPhoto is null) RetryPrefetch(row);
@@ -192,7 +194,7 @@ public sealed class SlotService(
                 }
                 // Not even a cached copy of the current photo: try to replace it.
             }
-            return await RotateAsync(row, NewContext(), ct).ConfigureAwait(false);
+            return await RotateAsync(row, NewContext(fetch), ct).ConfigureAwait(false);
         }
         finally
         {
@@ -287,7 +289,7 @@ public sealed class SlotService(
         public bool NetworkFailed { get; set; }
     }
 
-    private Context NewContext()
+    private Context NewContext(FetchState? fetch = null)
     {
         var eligible = GetEligible();
         var now = time.GetUtcNow();
@@ -295,7 +297,7 @@ public sealed class SlotService(
         var midnight = local.Date;
         var startOfToday = new DateTimeOffset(midnight, tz.GetUtcOffset(midnight));
         return new Context(eligible.List, config().OnThisDayProbability, now, DateOnly.FromDateTime(midnight), startOfToday,
-            eligible.ById, new FetchState());
+            eligible.ById, fetch ?? new FetchState());
     }
 
     /// <summary>
@@ -326,8 +328,18 @@ public sealed class SlotService(
     private async Task<SlotView?> TryReplaceAsync(SlotRow row, Context ctx, bool upgrade, CancellationToken ct)
     {
         var tried = new HashSet<long>();
-        var chosen = await ChooseAsync(row, ctx, tried, upgrade, ct).ConfigureAwait(false);
-        if (chosen is null) return null;
+        var rejected = new HashSet<long>();
+        (CachedRendition Rendition, bool OnThisDay, bool Offline)? chosen;
+        while (true)
+        {
+            chosen = await ChooseAsync(row, ctx, tried, rejected, upgrade, ct).ConfigureAwait(false);
+            if (chosen is null) return null;
+            // Excluded while this rotation ran (exclusions do not wait for the gate): a failed pick, try another.
+            var id = chosen.Value.Rendition.PhotoId;
+            if (!store.IsExcluded(id)) break;
+            rejected.Add(id);
+            tried.Add(id);
+        }
 
         var (rendition, onThisDay, isOffline) = chosen.Value;
         store.RecordShown(rendition.PhotoId, row.Id, ctx.Now);
@@ -354,7 +366,7 @@ public sealed class SlotService(
     /// fetch that fails for a network reason (Graph unavailable or timed out) it goes straight to the cache fallback.
     /// </summary>
     private async Task<(CachedRendition Rendition, bool OnThisDay, bool Offline)?> ChooseAsync(
-        SlotRow row, Context ctx, HashSet<long> tried, bool upgrade, CancellationToken ct)
+        SlotRow row, Context ctx, HashSet<long> tried, IReadOnlySet<long> rejected, bool upgrade, CancellationToken ct)
     {
         var busy = BusyFor(row);
         var down = ctx.Fetch;
@@ -385,7 +397,7 @@ public sealed class SlotService(
         }
 
         var cached = cache.All()
-            .Where(c => ctx.Eligible.ContainsKey(c.PhotoId) && !busy.Contains(c.PhotoId))
+            .Where(c => ctx.Eligible.ContainsKey(c.PhotoId) && !busy.Contains(c.PhotoId) && !rejected.Contains(c.PhotoId))
             .GroupBy(c => c.PhotoId)
             .ToList();
         if (cached.Count == 0) return null;
@@ -401,8 +413,8 @@ public sealed class SlotService(
     /// OneDrive (its cached image is served until a replacement is found). Excluded or rule-rejected photos may not.
     /// </summary>
     private bool MayKeep(long photoId, Context ctx) =>
-        ctx.Eligible.ContainsKey(photoId)
-        || (!store.IsExcluded(photoId) && store.GetItemIdForPhoto(photoId) is null);
+        !store.IsExcluded(photoId) // checked live: the context's eligible snapshot may predate an exclusion
+        && (ctx.Eligible.ContainsKey(photoId) || store.GetItemIdForPhoto(photoId) is null);
 
     private PickResult? Pick(Context ctx, double pOnThisDay, IReadOnlySet<long> busy) =>
         picker.Pick(ctx.EligibleList, pOnThisDay, ctx.Today, ctx.Now, ctx.StartOfToday, busy);
@@ -421,10 +433,9 @@ public sealed class SlotService(
     private async Task<CachedRendition?> EnsureAsync(long photoId, int w, int h, FetchState state, CancellationToken ct)
     {
         using var timeout = new CancellationTokenSource(FetchTimeout, time);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         try
         {
-            return await fetcher.EnsureAsync(photoId, w, h, linked.Token).ConfigureAwait(false);
+            return await fetcher.EnsureAsync(photoId, w, h, ct, timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

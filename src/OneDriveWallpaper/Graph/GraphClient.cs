@@ -82,7 +82,7 @@ public sealed class GraphClient(
             return null;
         }
 
-        EnsureSuccess(response);
+        EnsureItemSuccess(response);
         using var doc = await ReadJsonAsync(response, ct);
         if (!doc.RootElement.TryGetProperty("value", out var list)
             || list.ValueKind != JsonValueKind.Array
@@ -96,7 +96,7 @@ public sealed class GraphClient(
 
         // Pre-authenticated URL: no bearer.
         using var image = await SendAsync(thumbUrl, bearer: false, ct);
-        EnsureSuccess(image);
+        EnsureItemSuccess(image);
         return await ReadBytesAsync(image, ct);
     }
 
@@ -104,7 +104,7 @@ public sealed class GraphClient(
     {
         var url = $"{BaseUrl}/me/drive/items/{Uri.EscapeDataString(itemId)}/content";
         using var response = await SendAsync(url, bearer: true, ct);
-        EnsureSuccess(response);
+        EnsureItemSuccess(response);
         return await ReadBytesAsync(response, ct);
     }
 
@@ -210,6 +210,19 @@ public sealed class GraphClient(
         else wait = DefaultRetryAfter;
 
         return wait < TimeSpan.Zero ? TimeSpan.Zero : wait > MaxRetryAfter ? MaxRetryAfter : wait;
+    }
+
+    /// <summary>
+    /// For a download of one item: a client error about the item itself (4xx other than 401, 408 and 429, e.g. 403,
+    /// 404 or 410) throws <see cref="GraphItemUnavailableException"/>; anything else as <see cref="EnsureSuccess"/>.
+    /// </summary>
+    private static void EnsureItemSuccess(HttpResponseMessage response)
+    {
+        var code = (int)response.StatusCode;
+        if (code is >= 400 and < 500 && response.StatusCode is not (HttpStatusCode.Unauthorized
+                or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests))
+            throw new GraphItemUnavailableException($"Microsoft Graph returned {code} {response.ReasonPhrase} for the item.");
+        EnsureSuccess(response);
     }
 
     private static void EnsureSuccess(HttpResponseMessage response)

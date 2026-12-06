@@ -21,6 +21,15 @@ public sealed class GraphUnavailableException : Exception
     public GraphUnavailableException(string message, Exception inner) : base(message, inner) { }
 }
 
+/// <summary>
+/// Graph answered, but this item cannot be downloaded (e.g. 403/404/410: deleted or no longer shared). Says nothing about
+/// the network: other items may still work.
+/// </summary>
+public sealed class GraphItemUnavailableException : Exception
+{
+    public GraphItemUnavailableException(string message) : base(message) { }
+}
+
 /// <summary>The configured OneDrive folder does not exist.</summary>
 public sealed class FolderNotFoundException : Exception
 {

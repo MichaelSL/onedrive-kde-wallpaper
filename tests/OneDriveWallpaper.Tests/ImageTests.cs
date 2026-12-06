@@ -236,6 +236,32 @@ public sealed class ImageTests : IDisposable
     }
 
     [Fact]
+    public async Task Item_error_on_original_returns_null()
+    {
+        var id = Seed();
+        _graph.ContentError = new GraphItemUnavailableException("404");
+        var fetcher = NewFetcher(out _);
+
+        Assert.Null(await fetcher.EnsureAsync(id, 1920, 1080, CancellationToken.None));
+        Assert.Empty(Directory.GetFiles(_dir));
+    }
+
+    [Fact]
+    public async Task Small_thumbnail_is_used_when_original_download_times_out()
+    {
+        var id = Seed();
+        var thumb = MakeImage(400, 300);
+        _graph.Thumbnails["item1"] = thumb;
+        _graph.ContentError = new OperationCanceledException("per-fetch timeout");
+        var fetcher = NewFetcher(out _);
+
+        var r = await fetcher.EnsureAsync(id, 1920, 1080, CancellationToken.None);
+
+        Assert.NotNull(r);
+        Assert.Equal(thumb, File.ReadAllBytes(r.Path));
+    }
+
+    [Fact]
     public async Task Small_thumbnail_is_used_when_original_download_is_unavailable()
     {
         var id = Seed();

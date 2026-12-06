@@ -269,6 +269,30 @@ public class GraphClientTests
         Assert.Equal("Bearer tok", handler.Requests[0].Authorization);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.Gone)]
+    public async Task Content_item_error_throws_item_unavailable(HttpStatusCode status)
+    {
+        var (client, handler, _) = Make();
+        handler.Enqueue(_ => new HttpResponseMessage(status));
+
+        await Assert.ThrowsAsync<GraphItemUnavailableException>(() => client.GetContentAsync("ITEM1", CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.RequestTimeout)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task Content_service_error_throws_unavailable(HttpStatusCode status)
+    {
+        var (client, handler, _) = Make();
+        handler.Enqueue(_ => new HttpResponseMessage(status));
+
+        await Assert.ThrowsAsync<GraphUnavailableException>(() => client.GetContentAsync("ITEM1", CancellationToken.None));
+    }
+
     [Fact]
     public async Task No_token_throws_GraphUnavailable()
     {

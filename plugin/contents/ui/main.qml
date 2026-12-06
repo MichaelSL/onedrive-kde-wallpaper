@@ -255,11 +255,9 @@ WallpaperItem {
         if (root.currentPhotoId === null) {
             return;
         }
-        root.request("POST", "/photo/" + root.currentPhotoId + "/exclude", status => {
-            if (status >= 200 && status < 300) {
-                root.poll();
-            }
-        });
+        // Re-poll whatever the outcome: the service records the exclusion at once and stops serving the photo, even
+        // when the rotation behind this request is still running (or the request timed out).
+        root.request("POST", "/photo/" + root.currentPhotoId + "/exclude", () => root.poll());
     }
 
     component PhotoLayer: Item {
