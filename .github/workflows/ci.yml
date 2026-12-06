@@ -37,6 +37,8 @@ jobs:
         run: scripts/test-next-version.sh
       - name: Azure app script tests
         run: scripts/test-create-azure-app.sh
+      - name: Installer argument tests
+        run: scripts/test-install-args.sh
 
   gitleaks:
     runs-on: ubuntu-24.04

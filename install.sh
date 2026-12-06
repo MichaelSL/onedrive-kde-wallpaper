@@ -8,6 +8,32 @@
 # Set ONEDRIVE_WALLPAPER_DRY_RUN=1 to print mutating commands without running.
 set -euo pipefail
 
+usage() {
+    cat <<'USAGE'
+Usage: ./install.sh [-h|--help]
+
+Installs the OneDrive Photos wallpaper for the current user (never as root):
+  - the service into ~/.local/lib/onedrive-wallpaper, linked from ~/.local/bin
+  - the systemd user unit "onedrive-wallpaper" (enabled and started)
+  - the Plasma plugin, via kpackagetool6
+
+Modes (detected automatically):
+  release  bin/onedrive-wallpaper sits next to this script (release archive)
+  source   src/OneDriveWallpaper sits next to this script (needs the .NET 11 SDK)
+
+Environment:
+  ONEDRIVE_WALLPAPER_DRY_RUN=1  print the mutating commands without running them
+
+The installer takes no other arguments.
+USAGE
+}
+
+case "$#:${1:-}" in
+    0:) ;;
+    1:-h | 1:--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+
 PLUGIN_ID="io.github.michaelsl.onedrivephotos"
 UNIT="onedrive-wallpaper"
 
