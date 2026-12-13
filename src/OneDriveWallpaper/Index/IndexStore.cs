@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Globalization;
 using Microsoft.Data.Sqlite;
+using OneDriveWallpaper.Config;
 
 namespace OneDriveWallpaper.Index;
 
@@ -30,15 +31,14 @@ public sealed class IndexStore : IDisposable
 
     public IndexStore(string dbPath)
     {
-        // The index reveals folder and file names: keep it private (SQLite gives -wal/-shm the database file's mode).
+        // The index reveals folder and file names (and holds delta_link): keep it and its directory private.
         var dir = Path.GetDirectoryName(Path.GetFullPath(dbPath));
-        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-            Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        const UnixFileMode privateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        using (new FileStream(dbPath, new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, UnixCreateMode = privateFile }))
+        if (!string.IsNullOrEmpty(dir))
+            PrivateFiles.EnsureDirectory(dir);
+        using (new FileStream(dbPath, new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, UnixCreateMode = PrivateFiles.FilePermissions }))
         {
         }
-        if (File.GetUnixFileMode(dbPath) != privateFile) File.SetUnixFileMode(dbPath, privateFile);
+        if (File.GetUnixFileMode(dbPath) != PrivateFiles.FilePermissions) File.SetUnixFileMode(dbPath, PrivateFiles.FilePermissions);
         _db = Open(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
         Exec("PRAGMA journal_mode = WAL");
         Exec("PRAGMA synchronous = NORMAL");

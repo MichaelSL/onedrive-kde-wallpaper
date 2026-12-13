@@ -48,8 +48,10 @@ public sealed class MsalTokenProvider : ITokenProvider
     public static Task<MsalTokenProvider> CreateAsync(string? clientId, TimeProvider time, ILogger log) =>
         CreateAsync(
             clientId, time, log,
-            Path.GetDirectoryName(AppPaths.FromEnvironment().DatabaseFile)!,
+            DefaultDataDir(),
             CreateKeyringCacheAsync);
+
+    private static string DefaultDataDir() => Path.GetDirectoryName(AppPaths.FromEnvironment().DatabaseFile)!;
 
     /// <param name="configure">Test seam: adjusts the MSAL app (e.g. an offline HTTP factory).</param>
     internal static async Task<MsalTokenProvider> CreateAsync(
@@ -121,7 +123,7 @@ public sealed class MsalTokenProvider : ITokenProvider
             }
             catch (MsalUiRequiredException ex)
             {
-                _log.LogInformation(ex, "Interactive sign-in required");
+                _log.LogInformation("Interactive sign-in required ({Error}).", Describe(ex));
                 _state = AuthState.NotSignedIn;
                 return null;
             }
@@ -132,7 +134,7 @@ public sealed class MsalTokenProvider : ITokenProvider
             }
             catch (Exception ex) when (ex is MsalException or HttpRequestException)
             {
-                _log.LogWarning(ex, "Transient token acquisition failure; keeping current auth state");
+                _log.LogWarning("Transient token acquisition failure ({Error}); keeping current auth state.", Describe(ex));
                 return null;
             }
         }
@@ -168,40 +170,24 @@ public sealed class MsalTokenProvider : ITokenProvider
         }
     }
 
-    public async Task LogoutAsync()
-    {
-        if (_app is null)
-        {
-            return;
-        }
+    /// <summary>
+    /// Signs out by deleting this app's whole keyring secret. Needs no client id or MSAL app: the CLI process exits
+    /// right after, so there is no in-memory token cache worth clearing.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The keyring is locked or unavailable.</exception>
+    public static Task WipeKeyringAsync() => WipeKeyringAsync(DefaultDataDir(), CreateKeyringCacheAsync);
 
-        await _gate.WaitAsync();
+    internal static async Task WipeKeyringAsync(string dataDir, Func<string, Task<ICacheBinding>> cacheFactory)
+    {
         try
         {
-            await EnsureCacheLockedAsync(force: false);
-            if (_state is AuthState.KeyringLocked)
-            {
-                throw new InvalidOperationException("Keyring locked - unlock it and retry.");
-            }
-
-            try
-            {
-                foreach (var account in await _app.GetAccountsAsync())
-                {
-                    await _app.RemoveAsync(account);
-                }
-            }
-            catch (Exception ex) when (ex is MsalCachePersistenceException or IOException)
-            {
-                MarkKeyringLocked(ex);
-                throw new InvalidOperationException("Keyring locked - unlock it and retry.", ex);
-            }
-
-            _state = AuthState.NotSignedIn;
+            var binding = await cacheFactory(dataDir);
+            binding.VerifyPersistence();
+            binding.Clear();
         }
-        finally
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _gate.Release();
+            throw new InvalidOperationException("Keyring locked - unlock it and retry.", ex);
         }
     }
 
@@ -254,17 +240,19 @@ public sealed class MsalTokenProvider : ITokenProvider
         }
     }
 
+    // Logging rule: never pass exception objects to the logger (stack traces and inner exceptions can carry token
+    // or URL fragments); log only this description. MSAL messages may echo request details, so use its error code.
+    private static string Describe(Exception ex) => ex is MsalException msal ? msal.ErrorCode : ex.Message;
+
     private void MarkKeyringLocked(Exception ex)
     {
-        _log.LogWarning(ex, "Secret Service keyring unavailable; token cache disabled");
+        _log.LogWarning("Secret Service keyring unavailable ({Error}); token cache disabled.", Describe(ex));
         _state = AuthState.KeyringLocked;
     }
 
     private static async Task<ICacheBinding> CreateKeyringCacheAsync(string dataDir)
     {
-        Directory.CreateDirectory(
-            dataDir,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        PrivateFiles.EnsureDirectory(dataDir);
         var props = new StorageCreationPropertiesBuilder("msal.cache", dataDir)
             .WithLinuxKeyring(
                 schemaName: "io.github.michaelsl.onedrive-wallpaper",
@@ -281,6 +269,11 @@ public sealed class MsalTokenProvider : ITokenProvider
         public void VerifyPersistence() => helper.VerifyPersistence();
 
         public void RegisterCache(ITokenCache cache) => helper.RegisterCache(cache);
+
+        // This keyring schema belongs solely to onedrive-wallpaper: wipe the secret completely on logout/purge.
+#pragma warning disable CS0618
+        public void Clear() => helper.Clear();
+#pragma warning restore CS0618
     }
 }
 
@@ -290,4 +283,6 @@ internal interface ICacheBinding
     void VerifyPersistence();
 
     void RegisterCache(ITokenCache cache);
+
+    void Clear();
 }

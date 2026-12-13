@@ -33,24 +33,7 @@ public sealed class ConfigStore(string path)
 
     public void Save(AppConfig config)
     {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
-        Directory.CreateDirectory(
-            directory,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-
-        var json = JsonSerializer.Serialize(config, Options);
-        var options = new FileStreamOptions
-        {
-            Mode = FileMode.Create,
-            Access = FileAccess.Write,
-            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
-        };
-        using (var stream = new StreamWriter(path, options))
-        {
-            stream.Write(json);
-        }
-
-        // Mode is only applied on creation; enforce it when overwriting an existing file.
-        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        PrivateFiles.EnsureDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+        PrivateFiles.WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(config, Options));
     }
 }

@@ -64,6 +64,8 @@ public class AuthTests
 
         public void RegisterCache(ITokenCache cache) =>
             cache.SetBeforeAccess(_ => throw new MsalCachePersistenceException("locked", new IOException()));
+
+        public void Clear() => throw new MsalCachePersistenceException("locked", new IOException());
     }
 
     [Fact]
@@ -76,7 +78,13 @@ public class AuthTests
         Assert.Equal(AuthState.KeyringLocked, provider.State);
         Assert.Null(await provider.GetAccessTokenAsync(CancellationToken.None));
         Assert.Equal(AuthState.KeyringLocked, provider.State);
-        await Assert.ThrowsAsync<InvalidOperationException>(provider.LogoutAsync);
+    }
+
+    [Fact]
+    public async Task Wiping_a_locked_keyring_throws()
+    {
+        await Assert.ThrowsAsync<InvalidOperationException>(() => MsalTokenProvider.WipeKeyringAsync(
+            Path.GetTempPath(), _ => Task.FromResult<ICacheBinding>(new ThrowingBinding())));
     }
 
     /// <summary>Stands in for the keyring: every cache access reloads <see cref="Blob"/> (as MsalCacheHelper does).</summary>
@@ -84,6 +92,7 @@ public class AuthTests
     {
         public byte[]? Blob { get; set; }
         public int Reads { get; private set; }
+        public int Clears { get; private set; }
 
         public void VerifyPersistence()
         {
@@ -94,6 +103,12 @@ public class AuthTests
             Reads++;
             args.TokenCache.DeserializeMsalV3(Blob, shouldClearExistingCache: true);
         });
+
+        public void Clear()
+        {
+            Clears++;
+            Blob = null;
+        }
     }
 
     /// <summary>
@@ -251,5 +266,16 @@ public class AuthTests
         await provider.PendingSwap;
 
         Assert.Equal("token-a", await provider.GetAccessTokenAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Wiping_the_keyring_clears_the_whole_cache()
+    {
+        var binding = new SharedCacheBinding { Blob = SignedInCache("client-id") };
+
+        await MsalTokenProvider.WipeKeyringAsync(Path.GetTempPath(), _ => Task.FromResult<ICacheBinding>(binding));
+
+        Assert.Equal(1, binding.Clears);
+        Assert.Null(binding.Blob);
     }
 }

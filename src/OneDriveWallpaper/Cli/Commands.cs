@@ -18,9 +18,10 @@ public sealed record CliEnv(
     TextWriter Err,
     AppPaths Paths,
     Func<int, ServiceApiClient> Api,
-    Func<string, Task<ILoginFlow>> Login);
+    Func<string, Task<ILoginFlow>> Login,
+    Func<Task> Logout);
 
-/// <summary>Seam over MSAL + Graph used by <c>login</c>/<c>logout</c> so failures can be simulated offline.</summary>
+/// <summary>Seam over MSAL + Graph used by <c>login</c> so failures can be simulated offline.</summary>
 public interface ILoginFlow
 {
     AuthState State { get; }
@@ -28,8 +29,6 @@ public interface ILoginFlow
     Task LoginAsync(Func<string, Task> showMessage, CancellationToken ct);
 
     Task ResolveFolderAsync(string path, CancellationToken ct);
-
-    Task LogoutAsync();
 }
 
 internal sealed class MsalLoginFlow(MsalTokenProvider tokens, HttpClient http) : ILoginFlow
@@ -41,8 +40,6 @@ internal sealed class MsalLoginFlow(MsalTokenProvider tokens, HttpClient http) :
 
     public async Task ResolveFolderAsync(string path, CancellationToken ct) =>
         await new GraphClient(http, tokens).ResolveFolderIdAsync(path, ct);
-
-    public Task LogoutAsync() => tokens.LogoutAsync();
 }
 
 internal sealed class VersionAction(TextWriter output) : System.CommandLine.Invocation.SynchronousCommandLineAction
@@ -79,7 +76,8 @@ public static class Commands
         {
             var tokens = await MsalTokenProvider.CreateAsync(clientId, TimeProvider.System, NullLogger.Instance);
             return new MsalLoginFlow(tokens, new HttpClient { Timeout = TimeSpan.FromMinutes(2) });
-        });
+        },
+        MsalTokenProvider.WipeKeyringAsync);
 
     public static RootCommand Build(CliEnv env)
     {
@@ -267,8 +265,8 @@ public static class Commands
 
             using var logs = LoggerFactory.Create(b => b.AddSimpleConsole(o => o.SingleLine = true));
             var log = logs.CreateLogger("onedrive-wallpaper");
-            AppPaths.EnsurePrivateDirectory(Path.GetDirectoryName(Path.GetFullPath(env.Paths.DatabaseFile))!);
-            AppPaths.EnsurePrivateDirectory(env.Paths.CacheDir);
+            PrivateFiles.EnsureDirectory(Path.GetDirectoryName(Path.GetFullPath(env.Paths.DatabaseFile))!);
+            PrivateFiles.EnsureDirectory(env.Paths.CacheDir);
             using var liveConfig = LiveConfig.Create(env.Paths.ConfigFile, config, TimeProvider.System, log);
             using var store = new IndexStore(env.Paths.DatabaseFile);
             using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
@@ -402,24 +400,12 @@ public static class Commands
     private static Command Logout(CliEnv env)
     {
         var command = new Command("logout", "Sign out and remove the stored token");
+        // Never reads config.json: a missing or corrupt config must not block removing the token (e.g. uninstall --purge).
         command.SetAction(async (_, _) =>
         {
-            var config = LoadConfig(env);
-            if (string.IsNullOrWhiteSpace(config.ClientId))
-            {
-                await env.Out.WriteLineAsync("Not configured; nothing to sign out of.");
-                return ExitCodes.Ok;
-            }
-
-            var flow = await env.Login(config.ClientId);
-            if (flow.State is AuthState.KeyringLocked)
-            {
-                return await KeyringLockedAsync(env);
-            }
-
             try
             {
-                await flow.LogoutAsync();
+                await env.Logout();
             }
             catch (InvalidOperationException)
             {

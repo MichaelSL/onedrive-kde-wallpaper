@@ -112,6 +112,23 @@ public sealed class ConfigTests : IDisposable
     }
 
     [Fact]
+    public void Save_tightens_existing_permissive_directory_and_file()
+    {
+        var dir = Path.Combine(_root, "permissive");
+        Directory.CreateDirectory(dir,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var path = Path.Combine(dir, "config.json");
+        File.WriteAllText(path, "{}");
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+
+        new ConfigStore(path).Save(new AppConfig { ClientId = "cid" });
+
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(dir));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+    }
+
+    [Fact]
     public void FromEnvironment_honours_xdg_vars()
     {
         var config = Path.Combine(_root, "c");
@@ -144,16 +161,16 @@ public sealed class ConfigTests : IDisposable
     }
 
     [Fact]
-    public void EnsurePrivateDirectory_creates_and_tightens_to_0700()
+    public void EnsureDirectory_creates_and_tightens_to_0700()
     {
         const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
         var created = Path.Combine(_root, "new", "dir");
-        AppPaths.EnsurePrivateDirectory(created);
+        PrivateFiles.EnsureDirectory(created);
         Assert.Equal(Private, File.GetUnixFileMode(created));
 
         var existing = Path.Combine(_root, "existing");
         Directory.CreateDirectory(existing, Private | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-        AppPaths.EnsurePrivateDirectory(existing);
+        PrivateFiles.EnsureDirectory(existing);
         Assert.Equal(Private, File.GetUnixFileMode(existing));
     }
 }

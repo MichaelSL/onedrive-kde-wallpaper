@@ -5,6 +5,8 @@ PartOf=graphical-session.target
 
 [Service]
 ExecStart=%h/.local/lib/onedrive-wallpaper/onedrive-wallpaper serve
+UMask=0077
+LimitCORE=0
 Restart=on-failure
 RestartSec=10
 # Exit 78 (EX_CONFIG): invalid config.json; restarting cannot help until it is fixed.

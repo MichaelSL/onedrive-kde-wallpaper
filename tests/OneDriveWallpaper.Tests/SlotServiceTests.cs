@@ -461,13 +461,15 @@ public sealed class SlotServiceTests : IDisposable
         Assert.NotEqual(first.PhotoId, next);
         var thumbCalls = _graph.ThumbnailCalls;
 
+        _graph.Thumbnails.Remove($"i{next}"); // rotation must serve the prefetched cache entry, not re-fetch
         _time.Advance(TimeSpan.FromDays(1));
         var second = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
 
         Assert.Equal(next, second.PhotoId);
-        Assert.Equal(thumbCalls, _graph.ThumbnailCalls); // served from the prefetched rendition
-        await h.Svc.PendingPrefetch;
+        Assert.Equal("ok", second.State);
         Assert.NotEqual(second.PhotoId, store.GetSlot("a")!.NextPhoto);
+        Assert.Equal(thumbCalls + 1, _graph.ThumbnailCalls); // 0 for the rotation + 1 for the next prefetch
     }
 
     [Fact]
@@ -558,17 +560,23 @@ public sealed class SlotServiceTests : IDisposable
         Assert.Equal(1, (await Current(h, "a")).PhotoId);
         await h.Svc.PendingPrefetch;
         Assert.Equal(2, store.GetSlot("a")!.NextPhoto);
-        var thumbs = _graph.ThumbnailCalls;
 
+        var requested = new List<string>();
+        _graph.OnThumbnail = (id, _) =>
+        {
+            lock (requested) requested.Add(id);
+            return Task.CompletedTask;
+        };
         _config = _config with { OnThisDayProbability = 1 };
         _time.Advance(TimeSpan.FromDays(1)); // 6 December
 
         var v = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
 
         Assert.Equal(2, v.PhotoId);
         Assert.False(v.IsOnThisDay);
-        Assert.Equal(thumbs + 1, _graph.ThumbnailCalls); // only the failed on-this-day attempt hit Graph
-        await h.Svc.PendingPrefetch;
+        Assert.Equal("i4", requested[0]); // the failed on-this-day attempt hit Graph
+        Assert.DoesNotContain("i2", requested); // photo 2 was served from the prefetched cache
     }
 
     [Fact]

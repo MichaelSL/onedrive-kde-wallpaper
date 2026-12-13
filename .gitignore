@@ -2,13 +2,21 @@ bin/
 obj/
 dist/
 out/
+TestResults/
 *.user
 .vs/
 .idea/
 .vscode/
 .superpowers/
 config.json
+# Variants and backup copies of config.json (config.local.json, config.json.bak, ...).
+config.*.json
+config.json.*
 *.db
 *.db-*
 msal*.cache*
 .env*
+*.dmp
+*.pem
+*.key
+*.pfx
