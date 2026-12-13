@@ -78,7 +78,13 @@ public class AuthTests
         Assert.Equal(AuthState.KeyringLocked, provider.State);
         Assert.Null(await provider.GetAccessTokenAsync(CancellationToken.None));
         Assert.Equal(AuthState.KeyringLocked, provider.State);
-        await Assert.ThrowsAsync<InvalidOperationException>(provider.LogoutAsync);
+    }
+
+    [Fact]
+    public async Task Wiping_a_locked_keyring_throws()
+    {
+        await Assert.ThrowsAsync<InvalidOperationException>(() => MsalTokenProvider.WipeKeyringAsync(
+            Path.GetTempPath(), _ => Task.FromResult<ICacheBinding>(new ThrowingBinding())));
     }
 
     /// <summary>Stands in for the keyring: every cache access reloads <see cref="Blob"/> (as MsalCacheHelper does).</summary>
@@ -262,21 +268,14 @@ public class AuthTests
         Assert.Equal("token-a", await provider.GetAccessTokenAsync(CancellationToken.None));
     }
 
-    [Theory]
-    [InlineData("client-id")]
-    [InlineData(null)]
-    public async Task Logout_clears_keyring_cache_even_without_client_id(string? clientId)
+    [Fact]
+    public async Task Wiping_the_keyring_clears_the_whole_cache()
     {
-        var binding = new SharedCacheBinding { Blob = SignedInCache("old-client-id") };
-        var provider = await MsalTokenProvider.CreateAsync(
-            clientId, new FakeTimeProvider(), NullLogger.Instance, Path.GetTempPath(),
-            _ => Task.FromResult<ICacheBinding>(binding),
-            b => b.WithHttpClientFactory(new OfflineHttpFactory()));
+        var binding = new SharedCacheBinding { Blob = SignedInCache("client-id") };
 
-        await provider.LogoutAsync();
+        await MsalTokenProvider.WipeKeyringAsync(Path.GetTempPath(), _ => Task.FromResult<ICacheBinding>(binding));
 
         Assert.Equal(1, binding.Clears);
         Assert.Null(binding.Blob);
-        Assert.Equal(clientId is null ? AuthState.NotConfigured : AuthState.NotSignedIn, provider.State);
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Globalization;
+using OneDriveWallpaper.Config;
 using OneDriveWallpaper.Index;
 
 namespace OneDriveWallpaper.Images;
@@ -13,8 +14,6 @@ public sealed record CachedRendition(long PhotoId, int W, int H, string Path);
 /// <summary>Bounded on-disk cache of screen-sized JPEG renditions, tracked in the index database. Thread-safe.</summary>
 public sealed class ImageCache
 {
-    private const string TempSuffix = ".tmp";
-
     private static readonly TimeSpan StaleTemp = TimeSpan.FromHours(1);
 
     /// <summary>LRU resolution: a hit refreshes last_access at most this often, so polls do not write every time.</summary>
@@ -38,7 +37,7 @@ public sealed class ImageCache
         _store = store;
         _cap = capBytes;
         _time = time ?? TimeProvider.System;
-        OneDriveWallpaper.Config.AppPaths.EnsurePrivateDirectory(dir);
+        PrivateFiles.EnsureDirectory(dir);
     }
 
     private static string FileName(long photoId, int w, int h) =>
@@ -78,27 +77,7 @@ public sealed class ImageCache
         {
             var name = FileName(photoId, w, h);
             var path = System.IO.Path.Combine(_dir, name);
-            var tmp = System.IO.Path.Combine(_dir, $".{name}.{Guid.NewGuid():N}{TempSuffix}");
-            const UnixFileMode privateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            try
-            {
-                using (var fs = new FileStream(tmp, new FileStreamOptions
-                {
-                    Mode = FileMode.CreateNew,
-                    Access = FileAccess.Write,
-                    UnixCreateMode = privateFile,
-                }))
-                {
-                    fs.Write(jpeg);
-                }
-
-                File.SetUnixFileMode(tmp, privateFile);
-                File.Move(tmp, path, overwrite: true);
-            }
-            finally
-            {
-                if (File.Exists(tmp)) File.Delete(tmp);
-            }
+            PrivateFiles.WriteAtomic(path, jpeg);
             _store.UpsertCacheEntry(name, photoId, jpeg.LongLength, _time.GetUtcNow());
             return new CachedRendition(photoId, w, h, path);
         }
@@ -147,7 +126,7 @@ public sealed class ImageCache
             {
                 var name = System.IO.Path.GetFileName(path);
                 if (known.Contains(name)) continue;
-                if (name.EndsWith(TempSuffix, StringComparison.Ordinal))
+                if (name.EndsWith(PrivateFiles.TempSuffix, StringComparison.Ordinal))
                 {
                     // Temp files of in-flight writes are left alone; stale ones are leftovers from a crash.
                     if (_time.GetUtcNow() - File.GetLastWriteTimeUtc(path) > StaleTemp) TryDelete(path);

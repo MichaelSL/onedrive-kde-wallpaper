@@ -30,7 +30,6 @@ public sealed class CliTests
         public Action? OnResolve { get; set; }
 
         public Action? OnLogin { get; set; }
-        public int Logouts { get; private set; }
 
         public Task LoginAsync(Func<string, Task> showMessage, CancellationToken ct)
         {
@@ -43,12 +42,6 @@ public sealed class CliTests
             Resolved.Add(path);
             OnResolve?.Invoke();
             return Resolve(path) is { } e ? Task.FromException(e) : Task.CompletedTask;
-        }
-
-        public Task LogoutAsync()
-        {
-            Logouts++;
-            return Task.CompletedTask;
         }
     }
 
@@ -65,7 +58,8 @@ public sealed class CliTests
             port => service is null
                 ? throw new InvalidOperationException("no api")
                 : new ServiceApiClient(new HttpClient(service) { BaseAddress = new Uri($"http://127.0.0.1:{port}") }),
-            _ => Task.FromResult<ILoginFlow>(flow));
+            _ => Task.FromResult<ILoginFlow>(flow),
+            () => throw new InvalidOperationException("no logout in tests"));
         return (env, o, e);
     }
 
@@ -77,7 +71,8 @@ public sealed class CliTests
         var env = new CliEnv(
             TextReader.Null, o, e, paths,
             _ => new ServiceApiClient(new HttpClient(handler) { BaseAddress = new Uri("http://127.0.0.1:47833") }),
-            _ => throw new InvalidOperationException("no login in tests"));
+            _ => throw new InvalidOperationException("no login in tests"),
+            () => throw new InvalidOperationException("no logout in tests"));
         return (env, o, e);
     }
 
@@ -335,7 +330,8 @@ public sealed class CliTests
                 return new ServiceApiClient(new HttpClient(new StubHttpHandler().Enqueue(_ => throw new HttpRequestException("refused")))
                     { BaseAddress = new Uri($"http://127.0.0.1:{port}") });
             },
-            _ => throw new InvalidOperationException("no login in tests"));
+            _ => throw new InvalidOperationException("no login in tests"),
+            () => throw new InvalidOperationException("no logout in tests"));
 
         Assert.Equal(3, await Run(env, "status"));
 
@@ -397,28 +393,34 @@ public sealed class CliTests
     }
 
     [Fact]
-    public async Task Logout_clears_keyring_even_when_config_is_missing_or_corrupt()
+    public async Task Logout_wipes_keyring_without_reading_config()
     {
-        var flow = new FakeFlow();
-        var missingConfig = TempConfig();
-        var (env1, out1, _) = MakeLoginEnv(flow, "", missingConfig);
-
-        Assert.Equal(0, await Run(env1, "logout"));
-        Assert.Equal(1, flow.Logouts);
-        Assert.Contains("Signed out.", out1.ToString());
-
-        Directory.CreateDirectory(Path.GetDirectoryName(missingConfig)!);
-        await File.WriteAllTextAsync(missingConfig, "{ corrupt json");
+        var config = TempConfig();
+        Directory.CreateDirectory(Path.GetDirectoryName(config)!);
+        await File.WriteAllTextAsync(config, "{ corrupt json");
         try
         {
-            var (env2, out2, _) = MakeLoginEnv(flow, "", missingConfig);
-            Assert.Equal(0, await Run(env2, "logout"));
-            Assert.Equal(2, flow.Logouts);
-            Assert.Contains("Signed out.", out2.ToString());
+            var logouts = 0;
+            var (env, o, _) = MakeLoginEnv(new FakeFlow(), "", config);
+            env = env with { Logout = () => { logouts++; return Task.CompletedTask; } };
+
+            Assert.Equal(ExitCodes.Ok, await Run(env, "logout"));
+            Assert.Equal(1, logouts);
+            Assert.Contains("Signed out.", o.ToString());
         }
         finally
         {
-            Directory.Delete(Path.GetDirectoryName(missingConfig)!, true);
+            Directory.Delete(Path.GetDirectoryName(config)!, true);
         }
+    }
+
+    [Fact]
+    public async Task Logout_reports_locked_keyring()
+    {
+        var (env, _, err) = MakeLoginEnv(new FakeFlow(), "", TempConfig());
+        env = env with { Logout = () => throw new InvalidOperationException("locked") };
+
+        Assert.Equal(ExitCodes.KeyringLocked, await Run(env, "logout"));
+        Assert.Contains("Keyring is locked", err.ToString());
     }
 }

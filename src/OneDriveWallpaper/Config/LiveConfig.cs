@@ -38,7 +38,7 @@ public sealed class LiveConfig : IOptionsMonitor<AppConfig>, IDisposable
     {
         var path = Path.GetFullPath(configFile);
         var dir = Path.GetDirectoryName(path)!;
-        AppPaths.EnsurePrivateDirectory(dir);
+        PrivateFiles.EnsureDirectory(dir);
         var factory = new ConfigFileOptionsFactory(path, initial, log);
 
         IFileProvider? files = null;

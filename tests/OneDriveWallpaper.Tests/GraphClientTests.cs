@@ -501,11 +501,9 @@ public class GraphClientTests
 
     [Theory]
     [InlineData("http://cdn.example/thumb/abc")]
-    [InlineData("https://127.0.0.1/thumb/abc")]
-    [InlineData("https://localhost/thumb/abc")]
     [InlineData("https://user@cdn.example/thumb/abc")]
     [InlineData("file:///etc/passwd")]
-    public async Task Thumbnail_rejects_insecure_or_loopback_download_url(string badThumbUrl)
+    public async Task Thumbnail_rejects_insecure_download_url(string badThumbUrl)
     {
         var (client, handler, _) = Make("secret-token");
         handler.EnqueueJson($$"""

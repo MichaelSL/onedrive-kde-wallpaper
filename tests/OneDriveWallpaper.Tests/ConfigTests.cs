@@ -161,16 +161,16 @@ public sealed class ConfigTests : IDisposable
     }
 
     [Fact]
-    public void EnsurePrivateDirectory_creates_and_tightens_to_0700()
+    public void EnsureDirectory_creates_and_tightens_to_0700()
     {
         const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
         var created = Path.Combine(_root, "new", "dir");
-        AppPaths.EnsurePrivateDirectory(created);
+        PrivateFiles.EnsureDirectory(created);
         Assert.Equal(Private, File.GetUnixFileMode(created));
 
         var existing = Path.Combine(_root, "existing");
         Directory.CreateDirectory(existing, Private | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-        AppPaths.EnsurePrivateDirectory(existing);
+        PrivateFiles.EnsureDirectory(existing);
         Assert.Equal(Private, File.GetUnixFileMode(existing));
     }
 }

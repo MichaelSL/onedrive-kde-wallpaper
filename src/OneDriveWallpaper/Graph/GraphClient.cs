@@ -156,7 +156,7 @@ public sealed class GraphClient(
 
     private async Task<HttpResponseMessage> SendAsync(string url, bool bearer, CancellationToken ct)
     {
-        var uri = ValidateRequestUri(url, bearer);
+        var uri = bearer ? RequireGraphUri(url) : RequireDownloadUri(url);
         for (var attempt = 1; ; attempt++)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
@@ -202,23 +202,23 @@ public sealed class GraphClient(
         }
     }
 
-    private static Uri ValidateRequestUri(string url, bool bearer)
-    {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
-            || uri.Scheme != Uri.UriSchemeHttps
-            || !string.IsNullOrEmpty(uri.UserInfo)
-            || uri.IsLoopback)
-        {
-            throw new GraphUnavailableException("Refusing insecure or invalid Microsoft Graph URL.");
-        }
+    private static readonly string GraphAuthority = new Uri(BaseUrl).GetLeftPart(UriPartial.Authority);
 
-        if (bearer && (!uri.Host.Equals("graph.microsoft.com", StringComparison.OrdinalIgnoreCase) || !uri.IsDefaultPort))
-        {
-            throw new GraphUnavailableException("Refusing to send bearer token to a non-Graph host.");
-        }
+    /// <summary>The bearer token may only go to the Graph endpoint itself (same scheme, host and port as <see cref="BaseUrl"/>).</summary>
+    private static Uri RequireGraphUri(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && string.IsNullOrEmpty(uri.UserInfo)
+        && uri.GetLeftPart(UriPartial.Authority).Equals(GraphAuthority, StringComparison.OrdinalIgnoreCase)
+            ? uri
+            : throw new GraphUnavailableException("Refusing to send bearer token to a non-Graph URL.");
 
-        return uri;
-    }
+    /// <summary>Pre-authenticated thumbnail URLs come from Graph and point at its CDNs (no token is sent): HTTPS only.</summary>
+    private static Uri RequireDownloadUri(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && uri.Scheme == Uri.UriSchemeHttps
+        && string.IsNullOrEmpty(uri.UserInfo)
+            ? uri
+            : throw new GraphUnavailableException("Refusing insecure or invalid download URL.");
 
     private static TimeSpan RetryAfter(HttpResponseMessage response)
     {

@@ -9,6 +9,7 @@ TestResults/
 .vscode/
 .superpowers/
 config.json
+# Variants and backup copies of config.json (config.local.json, config.json.bak, ...).
 config.*.json
 config.json.*
 *.db
