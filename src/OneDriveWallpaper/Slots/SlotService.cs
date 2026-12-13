@@ -372,6 +372,13 @@ public sealed class SlotService(
         var down = ctx.Fetch;
 
         var first = Pick(ctx, ctx.POnThisDay, busy);
+        if (first is null)
+        {
+            // Other slots' queued next photos are a soft reservation: taking one beats showing nothing (a small
+            // library). The owner discards it at rotation, because the busy set there includes this slot's current.
+            busy = BusyFor(row, includeQueued: false);
+            first = Pick(ctx, ctx.POnThisDay, busy);
+        }
         if (first is { IsOnThisDay: true } && !down.NetworkFailed)
         {
             if (await TryFetchAsync(first.PhotoId, row, tried, down, ct).ConfigureAwait(false) is { } otd) return (otd, true, false);
@@ -469,14 +476,17 @@ public sealed class SlotService(
         return (cache.TryGetAny(id), true);
     }
 
-    /// <summary>Photos other slots show or have prefetched, plus this slot's current photo (rotation must change it).</summary>
-    private HashSet<long> BusyFor(SlotRow row)
+    /// <summary>
+    /// Photos other slots show (and, with <paramref name="includeQueued"/>, have prefetched), plus this slot's current
+    /// photo (rotation must change it).
+    /// </summary>
+    private HashSet<long> BusyFor(SlotRow row, bool includeQueued = true)
     {
         var busy = new HashSet<long>();
         foreach (var s in store.GetSlots().Where(s => s.Id != row.Id))
         {
             if (s.CurrentPhoto is long c) busy.Add(c);
-            if (s.NextPhoto is long n) busy.Add(n);
+            if (includeQueued && s.NextPhoto is long n) busy.Add(n);
         }
         if (row.CurrentPhoto is long own) busy.Add(own);
         return busy;

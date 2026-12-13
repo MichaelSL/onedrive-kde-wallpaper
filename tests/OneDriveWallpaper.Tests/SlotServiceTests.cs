@@ -105,6 +105,25 @@ public sealed class SlotServiceTests : IDisposable
         Assert.Equal(new SlotView(1, "/image/1?w=320&h=240", "2016-03-14", false, "14 March 2016", "ok"), v);
     }
 
+    [Fact]
+    public async Task Slot_with_nothing_else_takes_another_slots_queued_next_photo()
+    {
+        // Found in CI: with 2 photos, once slot a has photo 2 queued as its next, slot b used to get nothing.
+        var store = NewStore();
+        Seed(store, 2);
+        var h = New(store);
+        var a = await Current(h, "a");
+        await h.Svc.PendingPrefetch;
+        var aRow = store.GetSlot("a")!;
+        Assert.NotNull(aRow.NextPhoto);
+        Assert.NotEqual(a.PhotoId, aRow.NextPhoto);
+
+        var b = await Current(h, "b");
+
+        Assert.Equal(aRow.NextPhoto, b.PhotoId); // queued photos are a soft reservation; current photos are hard
+        Assert.Equal(a.PhotoId, (await Current(h, "a")).PhotoId);
+    }
+
     [Theory]
     [InlineData(2)] // the shuffle bag resets every day, so only the busy set keeps the slots apart
     [InlineData(4)]
