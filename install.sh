@@ -138,12 +138,33 @@ case ":$PATH:" in
     *) echo "warning: $BIN_DIR is not on your PATH; add it to run 'onedrive-wallpaper' directly" >&2 ;;
 esac
 
-cat <<MSG
+# Tailor the closing message to what is already set up (an upgrade needs no setup steps).
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/onedrive-wallpaper/config.json"
+config_value() {
+    [ -f "$CONFIG_FILE" ] || return 0
+    if command -v jq >/dev/null 2>&1; then
+        jq -r --arg k "$1" '.[$k] // empty | strings' "$CONFIG_FILE" 2>/dev/null || true
+    else
+        sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$CONFIG_FILE" | head -n1
+    fi
+}
+CLIENT_ID="$(config_value clientId)"
+ROOT_PATH="$(config_value rootPath)"
 
-Installed. Next steps:
-  1. Register an Azure app (once): scripts/create-azure-app.sh --write-config
-     (see the README, "Azure app registration")
-  2. Run: onedrive-wallpaper login
-  3. Open Desktop and Wallpaper settings and pick "OneDrive Photos"
-     (plugin id: $PLUGIN_ID).
-MSG
+echo
+if [ -n "$CLIENT_ID" ] && [ -n "$ROOT_PATH" ]; then
+    echo "Installed. Your existing sign-in and settings are kept; the service was restarted."
+    echo "Check it with: onedrive-wallpaper status"
+else
+    echo "Installed. Next steps:"
+    n=1
+    if [ -z "$CLIENT_ID" ]; then
+        echo "  $n. Register an Azure app (once): scripts/create-azure-app.sh --write-config"
+        echo "     (see the README, \"Azure app registration\")"
+        n=$((n + 1))
+    fi
+    echo "  $n. Run: onedrive-wallpaper login"
+    n=$((n + 1))
+    echo "  $n. Open Desktop and Wallpaper settings and pick \"OneDrive Photos\""
+    echo "     (plugin id: $PLUGIN_ID)."
+fi
