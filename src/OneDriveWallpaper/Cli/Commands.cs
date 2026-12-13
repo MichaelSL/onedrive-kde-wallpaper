@@ -18,7 +18,7 @@ public sealed record CliEnv(
     TextWriter Err,
     AppPaths Paths,
     Func<int, ServiceApiClient> Api,
-    Func<string, Task<ILoginFlow>> Login);
+    Func<string?, Task<ILoginFlow>> Login);
 
 /// <summary>Seam over MSAL + Graph used by <c>login</c>/<c>logout</c> so failures can be simulated offline.</summary>
 public interface ILoginFlow
@@ -404,14 +404,17 @@ public static class Commands
         var command = new Command("logout", "Sign out and remove the stored token");
         command.SetAction(async (_, _) =>
         {
-            var config = LoadConfig(env);
-            if (string.IsNullOrWhiteSpace(config.ClientId))
+            string? clientId = null;
+            try
             {
-                await env.Out.WriteLineAsync("Not configured; nothing to sign out of.");
-                return ExitCodes.Ok;
+                clientId = LoadConfig(env).ClientId;
+            }
+            catch (InvalidOperationException)
+            {
+                // Corrupt config.json must not block removing the token from the keyring (e.g. during uninstall --purge).
             }
 
-            var flow = await env.Login(config.ClientId);
+            var flow = await env.Login(clientId);
             if (flow.State is AuthState.KeyringLocked)
             {
                 return await KeyringLockedAsync(env);

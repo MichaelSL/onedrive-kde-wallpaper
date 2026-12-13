@@ -478,4 +478,43 @@ public class GraphClientTests
         Assert.Equal("ROOTID", id);
         Assert.Equal("https://graph.microsoft.com/v1.0/me/drive/root?select=id", handler.Requests[0].Uri.OriginalString);
     }
+
+    [Theory]
+    [InlineData("http://graph.microsoft.com/v1.0/me/drive/items/ROOT/delta")]
+    [InlineData("https://evil.example/v1.0/me/drive/items/ROOT/delta")]
+    [InlineData("https://graph.microsoft.com.evil.example/v1.0/delta")]
+    [InlineData("https://graph.microsoft.com:8443/v1.0/delta")]
+    [InlineData("https://user@graph.microsoft.com/v1.0/delta")]
+    [InlineData("relative/path")]
+    public async Task Delta_rejects_non_graph_or_insecure_link_without_sending_token(string badLink)
+    {
+        var handler = new StubHttpHandler();
+        var tokens = new FakeTokenProvider("secret-token");
+        var client = new GraphClient(new HttpClient(handler), tokens);
+
+        await Assert.ThrowsAsync<GraphUnavailableException>(() =>
+            client.GetDeltaPageAsync(badLink, "ROOT", CancellationToken.None));
+
+        Assert.Empty(handler.Requests);
+        Assert.Equal(0, tokens.TokenRequests);
+    }
+
+    [Theory]
+    [InlineData("http://cdn.example/thumb/abc")]
+    [InlineData("https://127.0.0.1/thumb/abc")]
+    [InlineData("https://localhost/thumb/abc")]
+    [InlineData("https://user@cdn.example/thumb/abc")]
+    [InlineData("file:///etc/passwd")]
+    public async Task Thumbnail_rejects_insecure_or_loopback_download_url(string badThumbUrl)
+    {
+        var (client, handler, _) = Make("secret-token");
+        handler.EnqueueJson($$"""
+        { "value": [ { "c800x600": { "url": "{{badThumbUrl}}", "width": 800, "height": 600 } } ] }
+        """);
+
+        await Assert.ThrowsAsync<GraphUnavailableException>(() =>
+            client.GetThumbnailAsync("ITEM1", 800, 600, CancellationToken.None));
+
+        Assert.Single(handler.Requests);
+    }
 }

@@ -30,10 +30,10 @@ public sealed class IndexStore : IDisposable
 
     public IndexStore(string dbPath)
     {
-        // The index reveals folder and file names: keep it private (SQLite gives -wal/-shm the database file's mode).
+        // The index reveals folder and file names (and holds delta_link): keep it and its directory private.
         var dir = Path.GetDirectoryName(Path.GetFullPath(dbPath));
-        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-            Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        if (!string.IsNullOrEmpty(dir))
+            OneDriveWallpaper.Config.AppPaths.EnsurePrivateDirectory(dir);
         const UnixFileMode privateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         using (new FileStream(dbPath, new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, UnixCreateMode = privateFile }))
         {

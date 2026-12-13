@@ -112,6 +112,23 @@ public sealed class ConfigTests : IDisposable
     }
 
     [Fact]
+    public void Save_tightens_existing_permissive_directory_and_file()
+    {
+        var dir = Path.Combine(_root, "permissive");
+        Directory.CreateDirectory(dir,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var path = Path.Combine(dir, "config.json");
+        File.WriteAllText(path, "{}");
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+
+        new ConfigStore(path).Save(new AppConfig { ClientId = "cid" });
+
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(dir));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+    }
+
+    [Fact]
     public void FromEnvironment_honours_xdg_vars()
     {
         var config = Path.Combine(_root, "c");

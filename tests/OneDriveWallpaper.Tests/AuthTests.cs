@@ -64,6 +64,8 @@ public class AuthTests
 
         public void RegisterCache(ITokenCache cache) =>
             cache.SetBeforeAccess(_ => throw new MsalCachePersistenceException("locked", new IOException()));
+
+        public void Clear() => throw new MsalCachePersistenceException("locked", new IOException());
     }
 
     [Fact]
@@ -84,6 +86,7 @@ public class AuthTests
     {
         public byte[]? Blob { get; set; }
         public int Reads { get; private set; }
+        public int Clears { get; private set; }
 
         public void VerifyPersistence()
         {
@@ -94,6 +97,12 @@ public class AuthTests
             Reads++;
             args.TokenCache.DeserializeMsalV3(Blob, shouldClearExistingCache: true);
         });
+
+        public void Clear()
+        {
+            Clears++;
+            Blob = null;
+        }
     }
 
     /// <summary>
@@ -251,5 +260,23 @@ public class AuthTests
         await provider.PendingSwap;
 
         Assert.Equal("token-a", await provider.GetAccessTokenAsync(CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("client-id")]
+    [InlineData(null)]
+    public async Task Logout_clears_keyring_cache_even_without_client_id(string? clientId)
+    {
+        var binding = new SharedCacheBinding { Blob = SignedInCache("old-client-id") };
+        var provider = await MsalTokenProvider.CreateAsync(
+            clientId, new FakeTimeProvider(), NullLogger.Instance, Path.GetTempPath(),
+            _ => Task.FromResult<ICacheBinding>(binding),
+            b => b.WithHttpClientFactory(new OfflineHttpFactory()));
+
+        await provider.LogoutAsync();
+
+        Assert.Equal(1, binding.Clears);
+        Assert.Null(binding.Blob);
+        Assert.Equal(clientId is null ? AuthState.NotConfigured : AuthState.NotSignedIn, provider.State);
     }
 }

@@ -33,24 +33,32 @@ public sealed class ConfigStore(string path)
 
     public void Save(AppConfig config)
     {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
-        Directory.CreateDirectory(
-            directory,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var fullPath = Path.GetFullPath(path);
+        var directory = Path.GetDirectoryName(fullPath)!;
+        AppPaths.EnsurePrivateDirectory(directory);
 
+        const UnixFileMode privateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         var json = JsonSerializer.Serialize(config, Options);
-        var options = new FileStreamOptions
+        var tmp = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+        try
         {
-            Mode = FileMode.Create,
-            Access = FileAccess.Write,
-            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
-        };
-        using (var stream = new StreamWriter(path, options))
-        {
-            stream.Write(json);
-        }
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                UnixCreateMode = privateFile,
+            };
+            using (var stream = new StreamWriter(tmp, options))
+            {
+                stream.Write(json);
+            }
 
-        // Mode is only applied on creation; enforce it when overwriting an existing file.
-        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.SetUnixFileMode(tmp, privateFile);
+            File.Move(tmp, fullPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
     }
 }

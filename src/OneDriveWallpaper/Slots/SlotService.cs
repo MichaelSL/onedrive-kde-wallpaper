@@ -452,7 +452,7 @@ public sealed class SlotService(
         }
         catch (GraphUnavailableException ex)
         {
-            _log.LogWarning(ex, "Fetching photo {PhotoId} failed: OneDrive unavailable.", photoId);
+            _log.LogWarning("Fetching photo {PhotoId} failed: {Error}", photoId, ex.Message);
             state.NetworkFailed = true;
             return null;
         }

@@ -156,9 +156,10 @@ public sealed class GraphClient(
 
     private async Task<HttpResponseMessage> SendAsync(string url, bool bearer, CancellationToken ct)
     {
+        var uri = ValidateRequestUri(url, bearer);
         for (var attempt = 1; ; attempt++)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             if (bearer)
             {
                 var token = await tokens.GetAccessTokenAsync(ct)
@@ -199,6 +200,24 @@ public sealed class GraphClient(
 
             await _delay(wait, ct);
         }
+    }
+
+    private static Uri ValidateRequestUri(string url, bool bearer)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || uri.Scheme != Uri.UriSchemeHttps
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || uri.IsLoopback)
+        {
+            throw new GraphUnavailableException("Refusing insecure or invalid Microsoft Graph URL.");
+        }
+
+        if (bearer && (!uri.Host.Equals("graph.microsoft.com", StringComparison.OrdinalIgnoreCase) || !uri.IsDefaultPort))
+        {
+            throw new GraphUnavailableException("Refusing to send bearer token to a non-Graph host.");
+        }
+
+        return uri;
     }
 
     private static TimeSpan RetryAfter(HttpResponseMessage response)

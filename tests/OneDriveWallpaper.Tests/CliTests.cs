@@ -30,6 +30,7 @@ public sealed class CliTests
         public Action? OnResolve { get; set; }
 
         public Action? OnLogin { get; set; }
+        public int Logouts { get; private set; }
 
         public Task LoginAsync(Func<string, Task> showMessage, CancellationToken ct)
         {
@@ -44,7 +45,11 @@ public sealed class CliTests
             return Resolve(path) is { } e ? Task.FromException(e) : Task.CompletedTask;
         }
 
-        public Task LogoutAsync() => Task.CompletedTask;
+        public Task LogoutAsync()
+        {
+            Logouts++;
+            return Task.CompletedTask;
+        }
     }
 
     private static string TempConfig() =>
@@ -388,6 +393,32 @@ public sealed class CliTests
         finally
         {
             Directory.Delete(Path.GetDirectoryName(config)!, true);
+        }
+    }
+
+    [Fact]
+    public async Task Logout_clears_keyring_even_when_config_is_missing_or_corrupt()
+    {
+        var flow = new FakeFlow();
+        var missingConfig = TempConfig();
+        var (env1, out1, _) = MakeLoginEnv(flow, "", missingConfig);
+
+        Assert.Equal(0, await Run(env1, "logout"));
+        Assert.Equal(1, flow.Logouts);
+        Assert.Contains("Signed out.", out1.ToString());
+
+        Directory.CreateDirectory(Path.GetDirectoryName(missingConfig)!);
+        await File.WriteAllTextAsync(missingConfig, "{ corrupt json");
+        try
+        {
+            var (env2, out2, _) = MakeLoginEnv(flow, "", missingConfig);
+            Assert.Equal(0, await Run(env2, "logout"));
+            Assert.Equal(2, flow.Logouts);
+            Assert.Contains("Signed out.", out2.ToString());
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(missingConfig)!, true);
         }
     }
 }

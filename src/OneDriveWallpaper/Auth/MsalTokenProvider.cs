@@ -121,7 +121,7 @@ public sealed class MsalTokenProvider : ITokenProvider
             }
             catch (MsalUiRequiredException ex)
             {
-                _log.LogInformation(ex, "Interactive sign-in required");
+                _log.LogInformation("Interactive sign-in required ({ErrorCode}).", ex.ErrorCode);
                 _state = AuthState.NotSignedIn;
                 return null;
             }
@@ -130,9 +130,14 @@ public sealed class MsalTokenProvider : ITokenProvider
                 MarkKeyringLocked(ex);
                 return null;
             }
-            catch (Exception ex) when (ex is MsalException or HttpRequestException)
+            catch (MsalException ex)
             {
-                _log.LogWarning(ex, "Transient token acquisition failure; keeping current auth state");
+                _log.LogWarning("Transient token acquisition failure ({ErrorCode}); keeping current auth state.", ex.ErrorCode);
+                return null;
+            }
+            catch (HttpRequestException ex)
+            {
+                _log.LogWarning("Transient token acquisition failure ({Error}); keeping current auth state.", ex.Message);
                 return null;
             }
         }
@@ -170,26 +175,42 @@ public sealed class MsalTokenProvider : ITokenProvider
 
     public async Task LogoutAsync()
     {
-        if (_app is null)
-        {
-            return;
-        }
-
         await _gate.WaitAsync();
         try
         {
-            await EnsureCacheLockedAsync(force: false);
-            if (_state is AuthState.KeyringLocked)
+            if (_app is not null)
             {
-                throw new InvalidOperationException("Keyring locked - unlock it and retry.");
+                await EnsureCacheLockedAsync(force: false);
+                if (_state is AuthState.KeyringLocked)
+                {
+                    throw new InvalidOperationException("Keyring locked - unlock it and retry.");
+                }
+            }
+            else
+            {
+                try
+                {
+                    _binding ??= await _cacheFactory(_dataDir);
+                    _binding.VerifyPersistence();
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    MarkKeyringLocked(ex);
+                    throw new InvalidOperationException("Keyring locked - unlock it and retry.", ex);
+                }
             }
 
             try
             {
-                foreach (var account in await _app.GetAccountsAsync())
+                if (_app is not null)
                 {
-                    await _app.RemoveAsync(account);
+                    foreach (var account in await _app.GetAccountsAsync())
+                    {
+                        await _app.RemoveAsync(account);
+                    }
                 }
+
+                _binding!.Clear();
             }
             catch (Exception ex) when (ex is MsalCachePersistenceException or IOException)
             {
@@ -197,7 +218,7 @@ public sealed class MsalTokenProvider : ITokenProvider
                 throw new InvalidOperationException("Keyring locked - unlock it and retry.", ex);
             }
 
-            _state = AuthState.NotSignedIn;
+            _state = _app is null ? AuthState.NotConfigured : AuthState.NotSignedIn;
         }
         finally
         {
@@ -256,15 +277,13 @@ public sealed class MsalTokenProvider : ITokenProvider
 
     private void MarkKeyringLocked(Exception ex)
     {
-        _log.LogWarning(ex, "Secret Service keyring unavailable; token cache disabled");
+        _log.LogWarning("Secret Service keyring unavailable ({Error}); token cache disabled.", ex.Message);
         _state = AuthState.KeyringLocked;
     }
 
     private static async Task<ICacheBinding> CreateKeyringCacheAsync(string dataDir)
     {
-        Directory.CreateDirectory(
-            dataDir,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        AppPaths.EnsurePrivateDirectory(dataDir);
         var props = new StorageCreationPropertiesBuilder("msal.cache", dataDir)
             .WithLinuxKeyring(
                 schemaName: "io.github.michaelsl.onedrive-wallpaper",
@@ -281,6 +300,11 @@ public sealed class MsalTokenProvider : ITokenProvider
         public void VerifyPersistence() => helper.VerifyPersistence();
 
         public void RegisterCache(ITokenCache cache) => helper.RegisterCache(cache);
+
+        // This keyring schema belongs solely to onedrive-wallpaper: wipe the secret completely on logout/purge.
+#pragma warning disable CS0618
+        public void Clear() => helper.Clear();
+#pragma warning restore CS0618
     }
 }
 
@@ -290,4 +314,6 @@ internal interface ICacheBinding
     void VerifyPersistence();
 
     void RegisterCache(ITokenCache cache);
+
+    void Clear();
 }

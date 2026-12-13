@@ -38,8 +38,7 @@ public sealed class ImageCache
         _store = store;
         _cap = capBytes;
         _time = time ?? TimeProvider.System;
-        if (!Directory.Exists(dir))
-            Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        OneDriveWallpaper.Config.AppPaths.EnsurePrivateDirectory(dir);
     }
 
     private static string FileName(long photoId, int w, int h) =>
@@ -80,9 +79,20 @@ public sealed class ImageCache
             var name = FileName(photoId, w, h);
             var path = System.IO.Path.Combine(_dir, name);
             var tmp = System.IO.Path.Combine(_dir, $".{name}.{Guid.NewGuid():N}{TempSuffix}");
+            const UnixFileMode privateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             try
             {
-                File.WriteAllBytes(tmp, jpeg);
+                using (var fs = new FileStream(tmp, new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    UnixCreateMode = privateFile,
+                }))
+                {
+                    fs.Write(jpeg);
+                }
+
+                File.SetUnixFileMode(tmp, privateFile);
                 File.Move(tmp, path, overwrite: true);
             }
             finally
